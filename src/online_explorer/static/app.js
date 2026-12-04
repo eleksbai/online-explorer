@@ -197,9 +197,7 @@
 
   const treeState = {
     dirs: new Map(), // `${root}:${path}` -> { status, items, error }
-    expanded: new Set(),
-    active: null,
-    initialized: false,
+    expanded: new Set(), // `${root}:${path}` for every expanded directory
   };
 
   const keyOf = (path, root = state.root) => `${root}:${path}`;
@@ -246,8 +244,6 @@
   function clearTreeCache() {
     treeState.dirs.clear();
     treeState.expanded.clear();
-    treeState.active = null;
-    treeState.initialized = false;
   }
 
   async function submitLogin(event) {
@@ -516,18 +512,12 @@
     if (state.editing && state.dirty) {
       if (!window.confirm('当前文件有未保存的修改，确定要离开吗？')) return;
     }
-    const previousRoot = state.root;
     state.root = root;
     state.path = path;
     state.editing = false;
     state.dirty = false;
     state.file = null;
     state.dir = null;
-    if (previousRoot && previousRoot !== root) {
-      treeState.dirs.clear();
-      treeState.expanded.clear();
-      treeState.initialized = false;
-    }
     updateHistory(root, path, options.replace);
     syncRootTabs();
     await renderCurrent();
@@ -542,19 +532,22 @@
 
   // ---------------------------------------------------------- tree
 
-  function dirCache(path) {
-    return treeState.dirs.get(keyOf(path));
+  // The sidebar lists every mounted root at once, so each helper takes the
+  // root explicitly instead of assuming the active one.
+
+  function dirCache(root, path) {
+    return treeState.dirs.get(keyOf(path, root));
   }
 
-  async function loadDir(path, force = false) {
-    const key = keyOf(path);
+  async function loadDir(root, path, force = false) {
+    const key = keyOf(path, root);
     const cached = treeState.dirs.get(key);
     if (cached && cached.status === 'ready' && !force) return cached.items;
     if (cached && cached.status === 'loading') return cached.items || [];
     treeState.dirs.set(key, { status: 'loading', items: cached ? cached.items : [] });
     renderTree();
     try {
-      const query = `?root=${encodeURIComponent(state.root)}&path=${encodeURIComponent(path)}`;
+      const query = `?root=${encodeURIComponent(root)}&path=${encodeURIComponent(path)}`;
       const data = await api(`/api/list${query}`);
       treeState.dirs.set(key, { status: 'ready', items: data.items });
     } catch (err) {
@@ -568,19 +561,17 @@
     treeState.dirs.delete(keyOf(path));
   }
 
-  async function ensureExpanded(path, includeSelf) {
-    if (!treeState.initialized) {
-      treeState.initialized = true;
-      treeState.expanded.add(keyOf(''));
-    }
+  async function ensureExpanded(root, path, includeSelf) {
+    // The root is a node itself; keep it open for the mount being visited.
+    treeState.expanded.add(keyOf('', root));
     const segments = String(path).split('/').filter(Boolean);
     const limit = includeSelf ? segments.length : segments.length - 1;
-    await loadDir('');
+    await loadDir(root, '');
     let current = '';
     for (let i = 0; i < limit; i += 1) {
       current = current ? `${current}/${segments[i]}` : segments[i];
-      treeState.expanded.add(keyOf(current));
-      await loadDir(current);
+      treeState.expanded.add(keyOf(current, root));
+      await loadDir(root, current);
     }
     renderTree();
   }
@@ -593,13 +584,12 @@
   function renderTree() {
     const container = $('#tree');
     if (!container) return;
-    const rootInfo = state.roots.find((item) => item.name === state.root);
-    if (!rootInfo) {
-      container.innerHTML = '';
-      return;
-    }
     const fragment = document.createDocumentFragment();
-    fragment.appendChild(buildTreeNode({ name: rootInfo.name, path: '', type: 'dir', kind: 'dir' }, 0, true));
+    state.roots.forEach((root) => {
+      fragment.appendChild(
+        buildTreeNode({ name: root.name, path: '', type: 'dir', kind: 'dir' }, 0, root.name, true),
+      );
+    });
     container.replaceChildren(fragment);
     bindTreeEvents();
     highlightActive();
@@ -608,30 +598,36 @@
   function bindTreeEvents() {
     $$('.tree-row', $('#tree')).forEach((row) => {
       row.addEventListener('click', (event) => {
+        const root = row.dataset.nodeRoot;
         const isDir = row.dataset.type === 'dir';
         const path = row.dataset.path;
         if (!isDir) {
-          navigate(state.root, path);
+          navigate(root, path);
           return;
         }
-        const opening = !treeState.expanded.has(keyOf(path));
+        const opening = !treeState.expanded.has(keyOf(path, root));
         if (event.target.closest('.twisty')) {
           event.stopPropagation();
-          toggleDir(path, opening);
+          toggleDir(root, path, opening);
           return;
         }
-        toggleDir(path, opening);
+        if (row.dataset.root === '1' && root !== state.root) {
+          // Clicking another mount makes it active; the directory view opens it.
+          navigate(root, path);
+          return;
+        }
+        toggleDir(root, path, opening);
         // Clicking a row toggles it: expanding also opens the directory, while
         // collapsing is local and must not fetch or navigate (the tree would
         // otherwise be expanded again by the directory view).
-        if (opening && path !== state.path) navigate(state.root, path);
+        if (opening && (root !== state.root || path !== state.path)) navigate(root, path);
       });
     });
   }
 
-  function buildTreeNode(item, depth, isRoot) {
+  function buildTreeNode(item, depth, root, isRoot) {
     const wrapper = document.createElement('div');
-    wrapper.className = 'tree-node';
+    wrapper.className = isRoot ? 'tree-node tree-root' : 'tree-node';
     wrapper.setAttribute('role', 'treeitem');
 
     const row = document.createElement('div');
@@ -639,18 +635,22 @@
     row.style.setProperty('--depth', depth);
     row.dataset.path = item.path;
     row.dataset.type = item.type;
+    row.dataset.nodeRoot = root;
     if (isRoot) row.dataset.root = '1';
 
-    const expanded = treeState.expanded.has(keyOf(item.path));
+    const expanded = treeState.expanded.has(keyOf(item.path, root));
     const isDir = item.type === 'dir';
     const twisty = isDir
       ? `<button class="twisty ${expanded ? 'open' : ''}" data-twisty title="${expanded ? '收起' : '展开'}">${icon('chevron')}</button>`
       : '<span class="twisty leaf"></span>';
-    row.innerHTML = `${twisty}${fileIcon(item)}<span class="tree-name">${esc(item.name)}</span>`;
+    const rowIcon = isRoot
+      ? `<span class="file-ico" style="color:var(--folder)">${icon(root === state.root ? 'folder-open' : 'folder')}</span>`
+      : fileIcon(item);
+    row.innerHTML = `${twisty}${rowIcon}<span class="tree-name">${esc(item.name)}</span>`;
     wrapper.appendChild(row);
 
     if (isDir && expanded) {
-      const entry = dirCache(item.path);
+      const entry = dirCache(root, item.path);
       const children = document.createElement('div');
       children.setAttribute('role', 'group');
       if (!entry || entry.status === 'loading') {
@@ -664,7 +664,7 @@
         if (!visible.length) {
           children.innerHTML = '<div class="tree-empty">无匹配项</div>';
         } else {
-          visible.forEach((child) => children.appendChild(buildTreeNode(child, depth + 1, false)));
+          visible.forEach((child) => children.appendChild(buildTreeNode(child, depth + 1, root, false)));
         }
       }
       wrapper.appendChild(children);
@@ -674,23 +674,26 @@
 
   function highlightActive() {
     $$('.tree-row', $('#tree')).forEach((row) => {
-      row.classList.toggle('active', row.dataset.path === state.path);
+      const active = row.dataset.nodeRoot === state.root && row.dataset.path === state.path;
+      row.classList.toggle('active', active);
     });
   }
 
   function revealActiveRow() {
-    const row = $$('.tree-row', $('#tree')).find((el) => el.dataset.path === state.path);
+    const row = $$('.tree-row', $('#tree')).find(
+      (el) => el.dataset.nodeRoot === state.root && el.dataset.path === state.path,
+    );
     if (row) row.scrollIntoView({ block: 'nearest' });
   }
 
-  async function toggleDir(path, forceOpen) {
-    const key = keyOf(path);
+  async function toggleDir(root, path, forceOpen) {
+    const key = keyOf(path, root);
     const isOpen = treeState.expanded.has(key);
     const shouldOpen = forceOpen === undefined ? !isOpen : forceOpen;
     if (shouldOpen) {
       treeState.expanded.add(key);
       // Always refresh on expand so changes made outside the browser show up.
-      await loadDir(path, true);
+      await loadDir(root, path, true);
       renderTree();
     } else {
       treeState.expanded.delete(key);
@@ -1021,7 +1024,7 @@
     if (token !== state.navToken) return;
     state.dir = data;
     // Keep the sidebar in sync with what the listing just fetched from disk.
-    treeState.dirs.set(keyOf(state.path), { status: 'ready', items: data.items });
+    treeState.dirs.set(keyOf(state.path, state.root), { status: 'ready', items: data.items });
     renderTree();
     setDocumentTitle(state.path);
     renderBreadcrumbs('dir');
@@ -1064,7 +1067,7 @@
       });
     });
 
-    await ensureExpanded(state.path, true);
+    await ensureExpanded(state.root, state.path, true);
     if (token === state.navToken) {
       highlightActive();
       revealActiveRow();
@@ -1082,7 +1085,7 @@
     shell.className = 'viewer';
     viewport.appendChild(shell);
 
-    await ensureExpanded(state.path, false);
+    await ensureExpanded(state.root, state.path, false);
     if (token !== state.navToken) return;
     highlightActive();
     revealActiveRow();
@@ -2294,7 +2297,7 @@
         invalidateDir(dirPath);
         invalidateDir(parentOf(dirPath));
         if (currentDirPath() === dirPath) renderCurrent();
-        loadDir(dirPath, true);
+        loadDir(state.root, dirPath, true);
       } else {
         let detail = `上传失败 (${xhr.status})`;
         try {
