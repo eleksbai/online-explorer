@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Online Explorer</title>
+  <link rel="icon" href="/static/favicon.svg" type="image/svg+xml" />
+  <link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+  <div class="app">
+    <header class="topbar">
+      <button class="icon-btn" id="btn-sidebar" data-icon="panel" title="折叠侧栏 (Ctrl+B)" aria-label="折叠侧栏"></button>
+      <a class="brand" href="/" id="brand">
+        <span class="brand-mark" data-icon="logo"></span>
+        <span class="brand-name">Online Explorer</span>
+      </a>
+      <nav class="root-tabs" id="root-tabs" aria-label="根目录"></nav>
+      <div class="topbar-right">
+        <span class="badge badge-warn" id="badge-mode" hidden></span>
+        <button class="icon-btn" id="btn-logout" data-icon="lock" title="锁定当前会话" aria-label="锁定当前会话" hidden></button>
+        <button class="icon-btn" id="btn-theme" data-icon="moon" title="切换主题" aria-label="切换主题"></button>
+        <a class="icon-btn" id="btn-github" href="https://github.com/eleksbai/online-explorer" target="_blank" rel="noopener" title="GitHub" data-icon="github"></a>
+      </div>
+    </header>
+
+    <div class="body">
+      <aside class="sidebar" id="sidebar">
+        <div class="search-wrap">
+          <span class="search-icon" data-icon="search"></span>
+          <input id="search" type="search" placeholder="筛选文件，Enter 全局搜索" autocomplete="off" spellcheck="false" />
+          <kbd class="search-kbd">/</kbd>
+          <button class="search-clear" id="search-clear" hidden data-icon="x" aria-label="清除"></button>
+        </div>
+        <div class="tree-wrap" id="tree-wrap">
+          <div class="tree" id="tree" role="tree"></div>
+          <div class="search-results" id="search-results" hidden></div>
+        </div>
+        <div class="sidebar-foot">
+          <span id="roots-count"></span>
+          <span class="dot">·</span>
+          <span id="side-version"></span>
+        </div>
+      </aside>
+      <div class="sidebar-resizer" id="sidebar-resizer" role="separator" aria-orientation="vertical"
+           aria-label="调整侧栏宽度" aria-controls="sidebar" aria-valuemin="200" aria-valuemax="560"
+           aria-valuenow="292" title="拖动调整宽度，双击恢复默认" tabindex="0"></div>
+
+      <main class="main" id="main">
+        <div class="toolbar" id="toolbar">
+          <nav class="breadcrumbs" id="breadcrumbs" aria-label="路径"></nav>
+          <div class="toolbar-actions" id="toolbar-actions"></div>
+        </div>
+        <div class="viewport" id="viewport"></div>
+      </main>
+
+      <div class="sidebar-backdrop" id="sidebar-backdrop" hidden></div>
+    </div>
+  </div>
+
+  <div class="drawer-mask" id="drawer-mask" hidden></div>
+  <aside class="drawer" id="drawer" hidden aria-label="文件属性"></aside>
+
+  <div class="drop-overlay" id="drop-overlay" hidden>
+    <div class="drop-card" data-icon="upload">
+      <strong>松开鼠标上传</strong>
+      <span id="drop-target"></span>
+    </div>
+  </div>
+
+  <div class="login-screen" id="login-screen" hidden>
+    <form class="login-card" id="login-form" autocomplete="off">
+      <div class="login-mark" data-icon="lock"></div>
+      <h2 class="login-title" id="login-title">需要访问口令</h2>
+      <p class="login-hint" id="login-hint">此服务已启用口令保护，请输入口令后继续浏览。</p>
+      <div class="login-field">
+        <input id="login-password" type="password" placeholder="请输入访问口令"
+               autocomplete="current-password" spellcheck="false" aria-label="访问口令" />
+        <button type="button" class="login-reveal" id="login-reveal"
+                data-icon="eye" title="显示口令" aria-label="显示口令"></button>
+      </div>
+      <div class="login-error" id="login-error" hidden></div>
+      <button type="submit" class="btn primary login-submit" id="login-submit">进入</button>
+      <p class="login-foot">口令只在本浏览器会话内有效，关闭浏览器后需重新输入。</p>
+    </form>
+  </div>
+
+  <div class="toasts" id="toasts"></div>
+  <input type="file" id="file-input" multiple hidden />
+  <input type="file" id="folder-input" webkitdirectory hidden />
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

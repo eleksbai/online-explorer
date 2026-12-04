@@ -1,0 +1,82 @@
+[project]
+name = "online-explorer"
+description = "A colorful local file explorer in your browser - a batteries-included replacement for `python -m http.server`, with preview, editing and upload."
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+requires-python = ">=3.9"
+dynamic = ["version"]
+authors = [{ name = "eleksbai" }]
+keywords = [
+    "http-server",
+    "file-browser",
+    "file-preview",
+    "static-server",
+    "dev-server",
+    "developer-tools",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Web Environment",
+    "Framework :: FastAPI",
+    "Intended Audience :: Developers",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Internet :: WWW/HTTP :: HTTP Servers",
+    "Topic :: Utilities",
+    "Typing :: Typed",
+]
+dependencies = [
+    "fastapi>=0.110",
+    "uvicorn[standard]>=0.29",
+    "python-multipart>=0.0.9",
+]
+
+[project.scripts]
+online-explorer = "online_explorer.cli:main"
+oe = "online_explorer.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/eleksbai/online-explorer"
+Repository = "https://github.com/eleksbai/online-explorer"
+Issues = "https://github.com/eleksbai/online-explorer/issues"
+Changelog = "https://github.com/eleksbai/online-explorer/releases"
+Documentation = "https://github.com/eleksbai/online-explorer#readme"
+
+[build-system]
+requires = ["hatchling>=1.27", "hatch-vcs>=0.4"]
+build-backend = "hatchling.build"
+
+[tool.hatch.version]
+source = "vcs"
+
+[tool.hatch.version.raw-options]
+fallback_version = "0.1.0"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/online_explorer"]
+
+[tool.hatch.build.targets.sdist]
+include = [
+    "/src",
+    "/tests",
+    "/README.md",
+    "/README.zh-CN.md",
+    "/LICENSE",
+    "/pyproject.toml",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0",
+    "httpx>=0.27",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"

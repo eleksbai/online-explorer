@@ -1,0 +1,222 @@
+# Online Explorer
+
+[![English](https://img.shields.io/badge/English-lightgrey)](https://github.com/eleksbai/online-explorer/blob/main/README.md)
+[![简体中文](https://img.shields.io/badge/简体中文-blue)](https://github.com/eleksbai/online-explorer/blob/main/README.zh-CN.md)
+
+**在浏览器里浏览、预览、编辑本地文件 —— `python -m http.server` 的增强版。**
+
+[![PyPI version](https://img.shields.io/pypi/v/online-explorer.svg)](https://pypi.org/project/online-explorer/)
+[![Python versions](https://img.shields.io/pypi/pyversions/online-explorer.svg)](https://pypi.org/project/online-explorer/)
+[![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+
+一条命令把任意目录（支持同时挂载多个目录）变成一个漂亮的 Web 文件管理器：
+左侧目录树、右侧文件预览，URL 与文件路径一一对应，支持常用格式的在线预览、
+文件属性查看、可选的在线编辑与上传。
+
+默认只读，默认监听 `0.0.0.0:8000`（与 `python -m http.server` 一致）；只想自己用时可加 `-H 127.0.0.1`，对外共享时建议加 `--password`。
+
+---
+
+## 功能特性
+
+- **多目录挂载**：一次启动可挂载多个目录，页面顶部一键切换。
+- **文件目录树**：懒加载树形导航，支持过滤与全局文件名搜索（`Enter`）。
+- **可调侧栏与移动端适配**：桌面端拖动侧栏右边缘即可调整宽度（双击恢复默认，宽度会被记住）；窄屏自动切换为抽屉式导航，默认收起，点击遮罩或按 `Esc` 收起，进入目录后自动关闭。
+- **URL 即路径**：当前文件路径直接体现在地址栏（`/r/<root>/<path>`），可直接分享或收藏，刷新后原地恢复。
+- **丰富的预览**：图片、视频、音频、PDF、Markdown、HTML、CSV、JSON、代码/文本、SVG 等。
+- **大文件分片预览**：代码/纯文本超过 2 MB 时先加载前 2000 行，滚动到底部继续加载，行号连续；文件变化后继续加载会提示刷新，避免新旧内容混在一起。
+- **文件属性面板**：点击 ⓘ 查看大小、MIME、权限、时间；图片显示长宽、格式、宽高比；文本显示编码、行数、字符数。
+- **在线编辑（默认关闭）**：代码/文本预览与编辑器默认显示行号（点击行号栏可隐藏）、编辑按钮可再次点击退出（未保存时询问是否保存）、`Ctrl+S` 保存、磁盘文件被外部修改时冲突检测（409）。
+- **上传（默认关闭）**：按钮上传、拖拽上传，支持整个文件夹（保留目录结构）；同名文件覆盖前会二次确认。
+- **明暗主题**：跟随系统，可手动切换并记住选择。
+- **零图像依赖**：图片尺寸由内置的头部解析器完成，不依赖 Pillow。
+- **可选访问口令（默认关闭）**：`--password` 开启后，访问任何文件或接口都必须先输入口令；口令通过浏览器会话 Cookie 保持，关闭浏览器即失效，页面右上可随时「锁定」。
+- **安全**：路径穿越防护（`..`、绝对路径、盘符、NTFS 数据流、指向外部的符号链接/junction）、默认不向浏览器暴露挂载目录与文件的绝对路径、可选访问口令、HTML 使用沙箱 iframe 预览。
+
+## 安装
+
+需要 Python 3.9+。
+
+```bash
+# 推荐：作为独立的命令行工具安装
+uv tool install online-explorer
+
+# 或者
+pipx install online-explorer
+
+# 或者安装到当前环境
+pip install online-explorer
+```
+
+## 快速开始
+
+```bash
+# 展示当前目录（默认 http://127.0.0.1:8000，局域网也可访问）
+online-explorer
+
+# 只允许本机访问
+online-explorer -H 127.0.0.1
+
+# 指定端口
+online-explorer -p 8080
+
+# 同时挂载多个目录：第一个为默认打开的根目录
+online-explorer ./docs ./assets ~/notes
+
+# 开启在线编辑与上传
+online-explorer . --edit
+
+# 设置访问口令（推荐在局域网共享时使用）
+online-explorer . -P my-secret
+
+# 不带值时会安全地提示输入口令（不会进入 shell 历史）
+online-explorer . --password
+
+# 也可以用模块方式运行
+python -m online_explorer .
+```
+
+启动后终端会打印每个根目录的访问地址：
+
+```
+  Online Explorer v0.1.261205
+
+  Local   http://127.0.0.1:8000
+  Network http://192.168.1.10:8000
+  Roots
+    online-explorer D:\code\online-explorer
+    src            D:\code\online-explorer\src
+  Edit    enabled   Upload enabled
+  Auth    password required
+  Press Ctrl+C to stop.
+```
+
+## 命令行参数
+
+| 参数 | 说明 |
+| --- | --- |
+| `DIR ...` | 要展示的目录，可多个；为空时使用当前目录；第一个作为默认根目录 |
+| `-p, --port PORT` | 监听端口，默认 `8000` |
+| `-H, --host HOST` | 绑定地址，默认 `0.0.0.0`（所有网卡，与 `python -m http.server` 一致）；`127.0.0.1` 仅本机可访问 |
+| `-E, --edit` | 允许在浏览器中编辑文本文件与上传文件（默认关闭） |
+| `-P, --password [PASSWORD]` | 开启访问口令；省略取值时会安全地提示输入（建议这样使用，避免口令进入 shell 历史） |
+| `--absolute` | 向浏览器下发挂载目录与文件的绝对路径（默认隐藏，只提供相对路径） |
+| `-V, --version` | 显示版本号 |
+
+## 支持预览的格式
+
+| 类型 | 格式 | 预览方式 |
+| --- | --- | --- |
+| 图片 | PNG、JPEG、GIF、WebP、BMP、ICO、SVG、AVIF | 原图展示，点击切换「适应窗口 / 原始大小」 |
+| 视频 | MP4、WebM、MOV、M4V、OGV 等 | 浏览器原生播放器（支持 Range 拖动） |
+| 音频 | MP3、WAV、OGG、FLAC、M4A、AAC 等 | 浏览器原生播放器 |
+| PDF | PDF | 浏览器内置 PDF 阅读器 |
+| Markdown | `.md` `.markdown` `.mdx` | 渲染预览 / 源码切换，相对图片与链接可用 |
+| 网页 | `.html` `.htm` | 沙箱 iframe 预览 / 源码切换 |
+| 表格 | `.csv` `.tsv` | 表格渲染 / 原始文本切换 |
+| JSON | `.json` `.jsonc` `.geojson` | 格式化高亮 / 原始内容切换 |
+| 代码 | Python、JavaScript、TypeScript、Go、Rust、Java、C/C++、Shell、SQL、YAML、TOML 等 | 行号 + 语法高亮；超过 2 MB 后按 2000 行分片，滚动加载 |
+| 其他 | 任意文件 | 属性查看 + 下载 |
+
+> 视频/音频能否播放取决于浏览器的编解码支持；Office 文档、压缩包、字体等以「下载」方式提供。
+
+## 界面
+
+- **左侧**：根目录切换、文件树、实时过滤与全局搜索；侧栏宽度可拖动调整，窄屏下自动变为可收起的抽屉。
+- **右侧**：目录列表 / 文件预览 / 编辑器，顶部面包屑与操作按钮（上传、下载、复制内容、编辑、属性、复制链接、刷新）。
+- **文件属性**：工具栏 ⓘ 打开右侧抽屉，图片会显示缩略图与尺寸信息；绝对路径默认不展示，启动时加 `--absolute` 才会出现。
+- **页面标题**：浏览器标签显示当前相对路径（如 `src/online_explorer/static`），位于根目录时显示 `Online Explorer`。
+
+### 快捷键
+
+| 快捷键 | 功能 |
+| --- | --- |
+| `/` | 聚焦搜索框 |
+| `Enter`（搜索框内） | 全局搜索 |
+| `Esc` | 关闭属性面板 / 退出搜索 / 取消编辑；移动端优先收起侧栏抽屉 |
+| `Ctrl/Cmd + S` | 保存编辑中的文件 |
+| `Ctrl/Cmd + B` | 折叠 / 展开左侧栏 |
+
+## 缓存与带宽
+
+适用于带宽有限或高延迟的网络，所有缓存都可在文件变化后自动失效：
+
+- **页面外壳**：`index.html` 使用 `no-store`，每次加载都是最新的。
+- **前端静态资源**：`style.css`、`app.js` 等 URL 带内容指纹（`?v=...`），响应为一年期 `immutable` 缓存；文件变化后指纹自动更新，升级后不会继续使用旧脚本。
+- **文件预览/媒体**：图片、视频、PDF 等的 URL 带 `?v=<mtime>`，同一个版本不会重复传输；服务端文件被修改后，刷新会得到新 URL，从而强制重新下载。不带版本参数直接访问时按 `no-cache` 处理。
+- **目录列表、属性、文本、搜索**：响应带 `ETag` 与 `no-cache`，内容未变时服务端返回 `304 Not Modified`，只传头部不传正文。
+- **大文件文本**：超过 2 MB 的代码/纯文本按 2000 行（或 512 KB）分片请求，只传当前可见范围；请求携带文件 mtime，文件在浏览过程中变化会返回 `409`，不会把新旧内容拼接在一起。
+- 服务端支持 `If-None-Match` 与 `If-Modified-Since`；视频等 Range 请求不受影响。
+
+因此，正常刷新只会拉取发生变化的内容，其余请求由浏览器缓存或 304 响应完成；外部修改文件后，刷新页面或重新进入目录即可看到最新内容。
+
+## 安全说明
+
+- 默认监听 `0.0.0.0`，同一局域网内能访问该端口的人都可以浏览共享目录；开启 `--edit` 后还可以修改文件。只在可信网络中使用，并建议加上 `--password`。
+- 接口默认只返回相对路径：`/api/roots` 与 `/api/stat` 不会泄露挂载目录在磁盘上的绝对路径，错误信息中的路径也会替换为 `/r/<root>/...`；确需查看时加 `--absolute`。
+- 只想本机使用时加 `-H 127.0.0.1`。首次在 Windows 上绑定 `0.0.0.0` 时，系统防火墙可能弹窗询问，允许后才能从其他设备访问。
+- 所有路径都会解析并校验必须位于挂载目录内，阻止 `..`、绝对路径、Windows 盘符与 NTFS 数据流等穿越方式；指向挂载目录外部的符号链接 / Windows junction 不会出现在列表与搜索结果中，访问也会被拒绝。
+- 口令保护覆盖全部 `/api/*` 与 `/raw/*` 请求（包括图片、视频等静态内容），未登录时页面只加载登录屏；登录成功后服务端签发随机令牌，写入 `HttpOnly`、`SameSite=Strict` 的**会话 Cookie**，关闭浏览器即失效，服务端默认 12 小时后也会强制失效。
+- 口令以明文比较、内存存储，不做加密：它只用于阻止随意的访问者，不应替代 HTTPS 与真正的身份认证系统。登录失败会附加固定延迟以减缓猜测。
+- HTML 文件在预览时运行在 `sandbox` iframe 中；直接打开 `/raw/...` 地址则与 `python -m http.server` 行为一致。
+
+## 开发
+
+项目使用 [uv](https://docs.astral.sh/uv/) 管理依赖：
+
+```bash
+uv sync                 # 创建虚拟环境并安装依赖（含 dev 依赖组）
+uv run pytest           # 运行测试
+uv run python -m online_explorer . --edit
+uv build                # 构建 sdist + wheel（版本号取自 git tag）
+```
+
+版本号来自 git tag（由 [hatch-vcs](https://github.com/ofek/hatch-vcs) 推导），不需要手工修改 `pyproject.toml`。
+
+目录结构：
+
+```
+src/online_explorer/
+├── cli.py          # 命令行入口、启动横幅
+├── app.py          # FastAPI 应用工厂、SPA 路由、原始文件响应、会话认证中间件
+├── api.py          # JSON API（会话 / 列表 / 属性 / 文本 / 保存 / 上传 / 搜索）
+├── auth.py         # 口令会话令牌（内存存储、过期与吊销）
+├── fs.py           # 目录挂载、路径安全、文件分类、图片尺寸、文本编码
+└── static/         # 前端（原生 HTML/CSS/JS，无构建步骤）
+tests/              # pytest 测试
+```
+
+## 发布到 PyPI
+
+发布由 GitHub Actions（`.github/workflows/publish.yml`）完成：推送 `v*` tag 后自动跑测试，用 `uv build` 构建，并通过 PyPI 的 Trusted Publishing（OIDC，无需 API Token）上传。
+
+版本号规则：`v<major>.<minor>.<YYMMDD>[.<n>]`，例如 `v0.1.261205`；同一天需要再次发布时追加递增序号（`v0.1.261205.1`）。版本由 hatch-vcs 从 tag 推导，`pyproject.toml` 不保存版本号。
+
+前置条件（只需配置一次）：
+
+1. GitHub 仓库 Settings → Environments 中创建名为 `pypi` 的环境
+2. PyPI → 项目 `online-explorer` → Publishing → 添加 pending publisher：
+   - Repository：`eleksbai/online-explorer`
+   - Workflow name：`publish.yml`
+   - Environment name：`pypi`
+
+```bash
+# 1. 先把改动提交并推送到 main（tag 必须指向 main 最新提交）
+git push
+
+# 2. 打 tag：v<major>.<minor>.<YYMMDD>，例如 v0.1.261205
+git tag v0.1.261205
+
+# 3. 推送 tag 触发发布
+git push origin v0.1.261205
+
+# 若发错了：在 main 上修好后重新打 tag 递增序号
+git tag v0.1.261205.1
+git push origin v0.1.261205.1
+```
+
+注意：tag 必须指向 main 最新提交且匹配 `v<major>.<minor>.<YYMMDD>[.<n>]`；已上传的版本号不能在 PyPI 上覆盖或复用。
+
+## License
+
+[Apache-2.0](LICENSE)
