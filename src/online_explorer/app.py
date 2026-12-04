@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import inspect
 from dataclasses import dataclass
 from datetime import timezone
 from email.utils import parsedate_to_datetime
@@ -98,12 +99,28 @@ def create_app(
     if not mounts:
         raise ValueError("At least one directory must be mounted")
 
+    # FastAPI 0.165+ instruments every request with OpenTelemetry by default.
+    # This server has no use for it, and opentelemetry-api 1.46 changed
+    # get_logger() to keyword-only arguments, which crashes that call site.
+    # Disable it when the installed FastAPI offers the option (older releases
+    # ship no native telemetry at all).
+    fastapi_options = {}
+    if "telemetry" in inspect.signature(FastAPI.__init__).parameters:
+        fastapi_options["telemetry"] = {
+            "tracing": False,
+            "metrics": False,
+            "logs": False,
+            "operation_spans": False,
+            "auto_configure": False,
+        }
+
     app = FastAPI(
         title="Online Explorer",
         version=__version__,
         docs_url=None,
         redoc_url=None,
         openapi_url=None,
+        **fastapi_options,
     )
     app.state.mounts: Dict[str, Mount] = {mount.name: mount for mount in mounts}
     app.state.settings = Settings(

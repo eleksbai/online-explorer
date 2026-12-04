@@ -66,6 +66,22 @@ def test_roots(client: TestClient) -> None:
     assert data["roots"] == [{"name": "docs"}]
 
 
+def test_fastapi_native_telemetry_is_disabled(client: TestClient) -> None:
+    """Keep FastAPI's unused OTel hooks off (opentelemetry-api 1.46 breaks them).
+
+    FastAPI 0.165+ instruments every request by default and calls
+    ``opentelemetry._logs.get_logger()`` positionally, which raises TypeError
+    once opentelemetry-api 1.46 makes those arguments keyword-only.
+    """
+    config = getattr(client.app, "_telemetry", None)
+    if config is None:  # pragma: no cover - FastAPI < 0.165 has no telemetry
+        pytest.skip("installed FastAPI has no native telemetry")
+    assert config["tracing"] is False
+    assert config["metrics"] is False
+    assert config["logs"] is False
+    assert config["auto_configure"] is False
+
+
 def test_absolute_paths_are_hidden_by_default(client: TestClient) -> None:
     stat = client.get("/api/stat", params={"root": "docs", "path": "hello.txt"}).json()
     assert "abs_path" not in stat
