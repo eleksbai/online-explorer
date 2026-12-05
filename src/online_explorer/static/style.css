@@ -652,10 +652,7 @@ body.resizing video { pointer-events: none; }
   box-shadow: 0 2px 18px rgba(0, 0, 0, 0.16);
   user-select: none;
   -webkit-user-drag: none;
-  will-change: transform;
 }
-.media-stage.actual-size { display: block; padding: 26px; }
-.media-stage.actual-size img { max-width: none; max-height: none; }
 .media-stage.panning, .media-stage.panning img.zoomable { cursor: grabbing; }
 
 .viewer-status {

@@ -1119,47 +1119,99 @@
     img.draggable = false;
     stage.appendChild(img);
     shell.appendChild(stage);
-    bindImageZoom(stage, img);
+    bindImageZoom(stage, img, stat.image);
     const dims = stat.image ? `${stat.image.width} × ${stat.image.height} px` : null;
     shell.appendChild(statusBar(stat, [dims, stat.image ? stat.image.format : null]));
   }
 
   // The stage behaves like a viewer: the wheel zooms around the cursor and a
   // held left button pans, so no scrollbars are needed. A click without any
-  // dragging still toggles between fit-to-window and actual size.
+  // dragging toggles between fit-to-window and actual size.
+  //
+  // Zooming resizes the <img> in CSS pixels instead of applying a transform
+  // scale: a scaled layer is rasterised at its fitted size and then magnified
+  // by the compositor, which turns large photos blurry, while a real resize
+  // makes the browser sample the full-resolution bitmap.
   const IMAGE_ZOOM_MIN = 0.1;
   const IMAGE_ZOOM_MAX = 20;
 
-  function bindImageZoom(stage, img) {
-    const view = { scale: 1, x: 0, y: 0 };
+  function bindImageZoom(stage, img, info) {
+    const view = { scale: 1, fit: 1, x: 0, y: 0, pinned: true };
     let drag = null;
     let swallowClick = false;
 
-    const apply = () => {
-      img.style.transform = `translate3d(${view.x}px, ${view.y}px, 0) scale(${view.scale})`;
+    const size = () => ({
+      w: img.naturalWidth || (info && info.width) || 0,
+      h: img.naturalHeight || (info && info.height) || 0,
+    });
+
+    const fitScale = () => {
+      const { w, h } = size();
+      if (!w || !h) return 1;
+      const box = getComputedStyle(stage);
+      const availW = stage.clientWidth - parseFloat(box.paddingLeft) - parseFloat(box.paddingRight);
+      const availH = stage.clientHeight - parseFloat(box.paddingTop) - parseFloat(box.paddingBottom);
+      if (availW <= 0 || availH <= 0) return 1;
+      return Math.min(1, availW / w, availH / h);
     };
+
+    const apply = () => {
+      const { w, h } = size();
+      if (!w || !h) return;
+      img.style.maxWidth = 'none';
+      img.style.maxHeight = 'none';
+      img.style.width = `${Math.round(w * view.scale)}px`;
+      img.style.height = `${Math.round(h * view.scale)}px`;
+      img.style.transform = `translate(${view.x}px, ${view.y}px)`;
+    };
+
+    const showFit = () => {
+      view.fit = fitScale();
+      view.scale = view.fit;
+      view.x = 0;
+      view.y = 0;
+      view.pinned = true;
+      apply();
+    };
+
+    // The server already probed the pixel size, so the box can be sized before
+    // the bitmap decodes and the first paint is never oversized.
+    if (info && info.width && info.height) showFit();
+    img.addEventListener('load', () => { if (view.pinned) showFit(); });
+    if (img.complete && img.naturalWidth) showFit();
+
+    if (window.ResizeObserver) {
+      const observer = new ResizeObserver(() => {
+        if (!stage.isConnected) { observer.disconnect(); return; }
+        if (view.pinned) showFit();
+      });
+      observer.observe(stage);
+    }
 
     stage.addEventListener('wheel', (event) => {
       // Always claim the wheel so the page never scrolls under the image.
       event.preventDefault();
-      if (!img.naturalWidth) return;
+      if (!size().w) return;
       const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? stage.clientHeight : 1;
       const step = Math.exp(-event.deltaY * unit * 0.0015);
-      const next = Math.min(IMAGE_ZOOM_MAX, Math.max(IMAGE_ZOOM_MIN, view.scale * step));
+      const min = view.fit * IMAGE_ZOOM_MIN;
+      const max = view.fit * IMAGE_ZOOM_MAX;
+      const next = Math.min(max, Math.max(min, view.scale * step));
       if (next === view.scale) return;
       const rect = img.getBoundingClientRect();
       const dx = event.clientX - (rect.left + rect.width / 2);
       const dy = event.clientY - (rect.top + rect.height / 2);
       const ratio = next / view.scale;
-      // Pin the point under the cursor while the scale changes.
+      // Pin the point under the cursor while the box is resized.
       view.x += dx * (1 - ratio);
       view.y += dy * (1 - ratio);
       view.scale = next;
+      view.pinned = false;
       apply();
     }, { passive: false });
 
     stage.addEventListener('pointerdown', (event) => {
-      if (event.button !== 0 || !img.naturalWidth) return;
+      if (event.button !== 0 || !size().w) return;
       drag = {
         id: event.pointerId,
         startX: event.clientX,
@@ -1201,11 +1253,15 @@
 
     img.addEventListener('click', () => {
       if (swallowClick) { swallowClick = false; return; }
-      stage.classList.toggle('actual-size');
-      view.scale = 1;
-      view.x = 0;
-      view.y = 0;
-      apply();
+      if (Math.abs(view.scale - 1) < 1e-3) {
+        showFit();
+      } else {
+        view.scale = 1; // 100% of the source pixels
+        view.x = 0;
+        view.y = 0;
+        view.pinned = false;
+        apply();
+      }
     });
   }
 
