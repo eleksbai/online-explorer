@@ -30,6 +30,7 @@
     markdown: '<path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/><path d="M7 15v-4l2 2 2-2v4M15 11v4M13.5 13.5 15 15l1.5-1.5"/>',
     download: '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m7 10 5 5 5-5"/><path d="M12 15V3"/>',
     edit: '<path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.12 2.12 0 0 1 3 3L12 15l-4 1 1-4Z"/>',
+    rename: '<path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/>',
     info: '<circle cx="12" cy="12" r="10"/><path d="M12 16v-4M12 8h.01"/>',
     upload: '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m17 8-5-5-5 5"/><path d="M12 3v12"/>',
     copy: '<rect x="8" y="8" width="14" height="14" rx="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/>',
@@ -877,8 +878,10 @@
       if (canEdit(stat)) {
         add('edit', '编辑', 'edit', state.editing ? 'on' : '');
       }
+      if (canRename(stat)) add('rename', '重命名', 'rename');
       add('info', '属性', 'info');
     } else if (stat && stat.type === 'dir') {
+      if (canRename(stat)) add('rename', '重命名', 'rename');
       add('info', '属性', 'info');
     }
     add('link', '链接', 'copy-link');
@@ -906,6 +909,8 @@
       }
     } else if (action === 'copy-content') {
       copyFileContent(stat);
+    } else if (action === 'rename') {
+      renameEntry(stat);
     } else if (action === 'info') {
       openInfo(state.path);
     } else if (action === 'copy-link') {
@@ -1034,9 +1039,13 @@
     const files = data.items.length - dirs;
     const viewport = $('#viewport');
     const rows = data.items.map((item) => {
-      const acts = item.type === 'file'
+      const acts = (item.type === 'file'
         ? `<button class="icon-btn" data-act="download" title="下载">${icon('download')}</button>`
-        : '';
+        : '') +
+        (state.capabilities.edit
+          ? `<button class="icon-btn" data-act="rename" title="重命名">${icon('rename')}</button>`
+          : '') +
+        `<button class="icon-btn" data-act="info" title="属性">${icon('info')}</button>`;
       return `<div class="file-row" data-path="${esc(item.path)}" data-type="${item.type}">` +
         `<div class="fr-name">${fileIcon(item)}<span class="fr-name-text">${esc(item.name)}</span></div>` +
         `<span class="fr-size">${item.type === 'dir' ? '—' : esc(fmtSize(item.size))}</span>` +
@@ -1059,7 +1068,10 @@
         btn.addEventListener('click', (event) => {
           event.stopPropagation();
           if (btn.dataset.act === 'info') openInfo(row.dataset.path);
-          else if (btn.dataset.act === 'download') {
+          else if (btn.dataset.act === 'rename') {
+            const item = data.items.find((entry) => entry.path === row.dataset.path);
+            if (item) renameEntry(item);
+          } else if (btn.dataset.act === 'download') {
             const item = data.items.find((entry) => entry.path === row.dataset.path);
             window.location.href = rawUrl(row.dataset.path, item ? item.mtime : null, 'download=1');
           }
@@ -2103,6 +2115,120 @@
     }
   }
 
+  // ---------------------------------------------------------- rename
+
+  let dialogCancel = null;
+
+  // Lightweight single-field dialog; resolves with the trimmed value or null
+  // when the user cancels (button, backdrop click or Esc).
+  function promptDialog({ title, hint, value = '', okLabel = '确定', validate }) {
+    const mask = $('#dialog-mask');
+    const form = $('#dialog-form');
+    const input = $('#dialog-input');
+    const error = $('#dialog-error');
+    const ok = $('#dialog-ok');
+    const hintEl = $('#dialog-hint');
+    $('#dialog-title').textContent = title;
+    hintEl.textContent = hint || '';
+    hintEl.hidden = !hint;
+    error.hidden = true;
+    error.textContent = '';
+    input.value = value;
+    ok.textContent = okLabel;
+    mask.hidden = false;
+    setTimeout(() => {
+      input.focus();
+      // Select the base name so the extension survives a quick retype.
+      const dot = value.lastIndexOf('.');
+      if (dot > 0) input.setSelectionRange(0, dot);
+      else input.select();
+    }, 30);
+    return new Promise((resolve) => {
+      const finish = (result) => {
+        dialogCancel = null;
+        form.removeEventListener('submit', onSubmit);
+        $('#dialog-cancel').removeEventListener('click', onCancel);
+        mask.removeEventListener('click', onMask);
+        mask.hidden = true;
+        resolve(result);
+      };
+      const onSubmit = (event) => {
+        event.preventDefault();
+        const next = input.value.trim();
+        const message = validate ? validate(next) : '';
+        if (message) {
+          error.textContent = message;
+          error.hidden = false;
+          input.focus();
+          return;
+        }
+        finish(next);
+      };
+      const onCancel = () => finish(null);
+      const onMask = (event) => { if (event.target === mask) finish(null); };
+      dialogCancel = onCancel;
+      form.addEventListener('submit', onSubmit);
+      $('#dialog-cancel').addEventListener('click', onCancel);
+      mask.addEventListener('click', onMask);
+    });
+  }
+
+  function validateEntryName(name) {
+    if (!name) return '名称不能为空。';
+    if (name === '.' || name === '..') return '名称不能是 . 或 ..。';
+    if (/[\\/:]/.test(name)) return '名称不能包含 \\ / : 等字符。';
+    if (/[\x00-\x1f]/.test(name)) return '名称不能包含控制字符。';
+    return '';
+  }
+
+  function canRename(stat) {
+    return Boolean(state.capabilities.edit && stat && stat.path && !state.editing);
+  }
+
+  function renameEntry(stat) {
+    if (!stat || !stat.path) return;
+    if (!state.capabilities.edit) {
+      toast('重命名功能未开启，请使用 --edit 启动', 'error');
+      return;
+    }
+    if (state.editing) {
+      toast('请先退出编辑再重命名', 'info');
+      return;
+    }
+    promptDialog({
+      title: stat.type === 'dir' ? '重命名文件夹' : '重命名文件',
+      hint: stat.path,
+      value: stat.name,
+      okLabel: '重命名',
+      validate: validateEntryName,
+    }).then((name) => {
+      if (name == null || name === stat.name) return;
+      applyRename(stat, name);
+    });
+  }
+
+  async function applyRename(stat, name) {
+    const parent = parentOf(stat.path);
+    try {
+      const data = await api(`/api/rename?root=${encodeURIComponent(state.root)}`, {
+        method: 'POST',
+        body: JSON.stringify({ path: stat.path, name }),
+      });
+      // Drop cached listings that still carry the old name.
+      invalidateDir(parent);
+      if (stat.type === 'dir') treeState.dirs.delete(keyOf(stat.path));
+      toast(`已重命名为 ${name}`, 'success');
+      if (state.path === stat.path) {
+        await navigate(state.root, data.path, { replace: true });
+      } else {
+        await renderCurrent();
+        if (state.path !== parent) await loadDir(state.root, parent, true);
+      }
+    } catch (err) {
+      toast(`重命名失败：${err.message}`, 'error', 5000);
+    }
+  }
+
   // ---------------------------------------------------------- info drawer
 
   function closeDrawer() {
@@ -2206,6 +2332,9 @@
     }
 
     const actions = [];
+    if (stat.path && state.capabilities.edit) {
+      actions.push(`<button class="btn small" data-rename type="button">${icon('rename')}重命名</button>`);
+    }
     if (stat.type === 'file') {
       actions.push(`<a class="btn small" href="${rawUrl(stat.path, stat.mtime)}" target="_blank" rel="noopener">${icon('external')}新标签页打开</a>`);
       actions.push(`<a class="btn small primary" href="${rawUrl(stat.path, stat.mtime, 'download=1')}">${icon('download')}下载</a>`);
@@ -2217,6 +2346,13 @@
       : '';
     const body = $('#drawer .drawer-body');
     if (body) body.innerHTML = thumb + rows.join('');
+    const renameBtn = $('#drawer [data-rename]');
+    if (renameBtn) {
+      renameBtn.addEventListener('click', () => {
+        closeDrawer();
+        renameEntry(stat);
+      });
+    }
     const title = $('#drawer .dh-title');
     if (title) {
       title.innerHTML = `${fileIcon({ name: stat.name, type: stat.type, kind: stat.kind })}<span class="dh-name">${esc(stat.name)}</span>`;
@@ -2491,6 +2627,11 @@
   // ---------------------------------------------------------- keyboard
 
   function handleEscape() {
+    const dialog = $('#dialog-mask');
+    if (dialog && !dialog.hidden) {
+      if (dialogCancel) dialogCancel();
+      return;
+    }
     if (isMobileLayout() && !navHidden()) { setNavHidden(true, false); return; }
     const drawer = $('#drawer');
     if (drawer && drawer.classList.contains('open')) { closeDrawer(); return; }

@@ -85,6 +85,20 @@
     </form>
   </div>
 
+  <div class="dialog-mask" id="dialog-mask" hidden>
+    <form class="dialog" id="dialog-form" autocomplete="off">
+      <h3 class="dialog-title" id="dialog-title">重命名</h3>
+      <p class="dialog-hint" id="dialog-hint"></p>
+      <input class="dialog-input" id="dialog-input" type="text" spellcheck="false"
+             autocomplete="off" aria-label="名称" />
+      <div class="dialog-error" id="dialog-error" hidden></div>
+      <div class="dialog-actions">
+        <button type="button" class="btn" id="dialog-cancel">取消</button>
+        <button type="submit" class="btn primary" id="dialog-ok">确定</button>
+      </div>
+    </form>
+  </div>
+
   <div class="toasts" id="toasts"></div>
   <input type="file" id="file-input" multiple hidden />
   <input type="file" id="folder-input" webkitdirectory hidden />

@@ -14,9 +14,11 @@ from online_explorer.fs import (
     encode_text,
     file_ext,
     human_size,
+    is_ignored,
     kind_for,
     looks_binary,
     mime_for,
+    normalize_ignore,
 )
 
 
@@ -142,6 +144,33 @@ def test_cli_edit_flag_covers_upload() -> None:
     parser = build_parser()
     assert parser.parse_args(["--edit"]).edit is True
     assert parser.parse_args(["-E"]).edit is True
+
+
+def test_cli_ignore_is_repeatable() -> None:
+    parser = build_parser()
+    args = parser.parse_args(["--ignore", "node_modules", "--ignore", "*.log,dist"])
+    assert args.ignore == ["node_modules", "*.log,dist"]
+
+
+def test_normalize_ignore_splits_and_cleans() -> None:
+    assert normalize_ignore(["node_modules,*.log", "./dist/", "node_modules"]) == (
+        "node_modules",
+        "*.log",
+        "dist",
+    )
+    assert normalize_ignore(None) == ()
+
+
+def test_is_ignored_matches_names_and_paths() -> None:
+    patterns = normalize_ignore(["node_modules", "*.log", "src/generated", "**/tmp"])
+    assert is_ignored(patterns, "node_modules")
+    assert is_ignored(patterns, "a/node_modules/pkg/index.js")
+    assert is_ignored(patterns, "logs/debug.log")
+    assert is_ignored(patterns, "src/generated/api.ts")
+    assert is_ignored(patterns, "x/tmp")
+    assert not is_ignored(patterns, "src/app.py")
+    assert not is_ignored(patterns, "")
+    assert not is_ignored((), "node_modules")
 
 
 @pytest.mark.parametrize(

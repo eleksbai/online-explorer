@@ -7,6 +7,7 @@ working on a bare Python installation.
 
 from __future__ import annotations
 
+import fnmatch
 import mimetypes
 import os
 import re
@@ -216,6 +217,49 @@ class Mount:
         except (OSError, RuntimeError):
             return False
         return resolved == self.path or self.path in resolved.parents
+
+
+def normalize_ignore(patterns: Optional[Sequence[str]]) -> Tuple[str, ...]:
+    """Flatten ``--ignore`` values into unique glob patterns.
+
+    Every value may hold several comma-separated patterns, so both
+    ``--ignore a --ignore b`` and ``--ignore a,b`` work. Surrounding
+    slashes and ``./`` prefixes are dropped because patterns are matched
+    against mount-relative paths.
+    """
+    result: List[str] = []
+    for value in patterns or ():
+        for part in str(value).replace("\\", "/").split(","):
+            part = part.strip()
+            while part.startswith("./"):
+                part = part[2:]
+            part = part.strip("/")
+            if not part or part in (".", ".."):
+                continue
+            if part not in result:
+                result.append(part)
+    return tuple(result)
+
+
+def is_ignored(patterns: Sequence[str], rel: str) -> bool:
+    """True when *rel* or one of its parents matches an ignore pattern.
+
+    Patterns are matched against each path segment (``node_modules`` hides
+    it at any depth) and against the relative path (``src/generated``
+    targets one subtree). ``fnmatch`` compares case-insensitively on
+    Windows, mirroring the filesystem.
+    """
+    rel = (rel or "").replace("\\", "/").strip("/")
+    if not patterns or not rel:
+        return False
+    parts = rel.split("/")
+    for index, name in enumerate(parts, 1):
+        current = "/".join(parts[:index])
+        for pattern in patterns:
+            name_pattern = pattern[3:] if pattern.startswith("**/") else pattern
+            if fnmatch.fnmatch(name, name_pattern) or fnmatch.fnmatch(current, pattern):
+                return True
+    return False
 
 
 def _unique_name(base: str, taken: set) -> str:

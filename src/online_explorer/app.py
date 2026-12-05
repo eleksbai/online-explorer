@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from datetime import timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
-from typing import Dict, Optional, Sequence
+from typing import Dict, Optional, Sequence, Tuple
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
@@ -17,7 +17,7 @@ from fastapi.staticfiles import StaticFiles
 from . import __version__
 from .api import router as api_router
 from .auth import COOKIE_NAME, DEFAULT_SESSION_TTL, SessionStore
-from .fs import Mount, mime_for
+from .fs import Mount, is_ignored, mime_for
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 INDEX_FILE = STATIC_DIR / "index.html"
@@ -84,6 +84,7 @@ class Settings:
     allow_upload: bool = False
     password_required: bool = False
     expose_absolute_paths: bool = False
+    ignore: Tuple[str, ...] = ()
 
 
 def create_app(
@@ -94,6 +95,7 @@ def create_app(
     password: Optional[str] = None,
     session_ttl: float = DEFAULT_SESSION_TTL,
     expose_absolute_paths: bool = False,
+    ignore: Sequence[str] = (),
 ) -> FastAPI:
     """Build the explorer application for the given mounts."""
     if not mounts:
@@ -128,6 +130,7 @@ def create_app(
         allow_upload=allow_upload,
         password_required=bool(password),
         expose_absolute_paths=expose_absolute_paths,
+        ignore=tuple(ignore),
     )
     app.state.sessions: Optional[SessionStore] = (
         SessionStore(password, ttl=session_ttl) if password else None
@@ -219,6 +222,10 @@ def create_app(
             target = mount.resolve(path)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if target != mount.path and is_ignored(
+            request.app.state.settings.ignore, mount.relative(target)
+        ):
+            raise HTTPException(status_code=404, detail="File not found")
         if not target.is_file():
             raise HTTPException(status_code=404, detail="File not found")
         try:

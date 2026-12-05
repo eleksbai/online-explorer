@@ -7,11 +7,11 @@ import getpass
 import os
 import socket
 import sys
-from typing import List, Optional
+from typing import List, Optional, Sequence
 
 from . import __version__
 from .app import create_app
-from .fs import MountError, build_mounts
+from .fs import MountError, build_mounts, normalize_ignore
 
 #: Sentinel used by ``--password`` when no value is given (prompt instead).
 _PASSWORD_PROMPT = object()
@@ -79,6 +79,7 @@ def print_banner(
     allow_modify: bool,
     password_required: bool = False,
     expose_absolute_paths: bool = False,
+    ignore: Sequence[str] = (),
 ) -> None:
     colours = Palette(_supports_color())
     print()
@@ -95,6 +96,8 @@ def print_banner(
             f"    {colours.bold(f'{mount.name:<14}')} "
             f"{colours.dim(str(mount.path))}"
         )
+    if ignore:
+        print(f"  {colours.green('Ignore')}  {colours.yellow(', '.join(ignore))}")
     mode = colours.green("enabled") if allow_modify else colours.dim("disabled")
     print(f"  {colours.green('Edit')}    {mode}   {colours.green('Upload')} {mode}")
     if expose_absolute_paths:
@@ -130,6 +133,7 @@ def build_parser() -> argparse.ArgumentParser:
             "  online-explorer\n"
             "  online-explorer ./docs ./assets -p 8080\n"
             "  online-explorer . --edit --password\n"
+            "  online-explorer . --ignore node_modules --ignore '*.log'\n"
             "  python -m online_explorer ~/notes --host 0.0.0.0 -p 9000 -P s3cret\n"
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -161,6 +165,12 @@ def build_parser() -> argparse.ArgumentParser:
         "securely (the browser session expires when it is closed)",
     )
     parser.add_argument(
+        "--ignore", action="append", default=[], metavar="PATTERN",
+        help="hide files and directories matching this glob pattern from the "
+        "tree, listings and search; repeat the flag or separate patterns with "
+        "commas (e.g. --ignore node_modules --ignore '*.log')",
+    )
+    parser.add_argument(
         "--absolute", action="store_true",
         help="send absolute paths of shared directories and files to the browser "
         "(default: hidden, only relative paths)",
@@ -186,6 +196,7 @@ def main(argv: Optional[List[str]] = None) -> None:
 
     allow_edit = args.edit
     allow_upload = args.edit
+    ignore = normalize_ignore(args.ignore)
 
     password = args.password
     if password is _PASSWORD_PROMPT:
@@ -205,6 +216,7 @@ def main(argv: Optional[List[str]] = None) -> None:
         allow_upload=allow_upload,
         password=password,
         expose_absolute_paths=args.absolute,
+        ignore=ignore,
     )
 
     print_banner(
@@ -214,6 +226,7 @@ def main(argv: Optional[List[str]] = None) -> None:
         args.edit,
         password_required=bool(password),
         expose_absolute_paths=args.absolute,
+        ignore=ignore,
     )
 
     import uvicorn

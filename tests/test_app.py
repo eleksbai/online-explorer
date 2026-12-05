@@ -488,6 +488,159 @@ def test_search(client: TestClient) -> None:
     assert empty["items"] == []
 
 
+def test_rename_disabled_by_default(client: TestClient) -> None:
+    res = client.post(
+        "/api/rename",
+        params={"root": "docs"},
+        json={"path": "hello.txt", "name": "greeting.txt"},
+    )
+    assert res.status_code == 403
+
+
+def test_rename_moves_files_and_directories(root: Path) -> None:
+    client = TestClient(create_app(build_mounts([root]), allow_edit=True))
+    renamed = client.post(
+        "/api/rename",
+        params={"root": "docs"},
+        json={"path": "hello.txt", "name": "greeting.txt"},
+    )
+    assert renamed.status_code == 200
+    assert renamed.json()["path"] == "greeting.txt"
+    assert (root / "greeting.txt").is_file()
+    assert not (root / "hello.txt").exists()
+
+    moved_dir = client.post(
+        "/api/rename",
+        params={"root": "docs"},
+        json={"path": "sub", "name": "notes"},
+    )
+    assert moved_dir.status_code == 200
+    assert moved_dir.json()["path"] == "notes"
+    assert (root / "notes" / "note.md").is_file()
+
+
+def test_rename_same_name_is_a_noop(root: Path) -> None:
+    client = TestClient(create_app(build_mounts([root]), allow_edit=True))
+    res = client.post(
+        "/api/rename",
+        params={"root": "docs"},
+        json={"path": "hello.txt", "name": "hello.txt"},
+    )
+    assert res.status_code == 200
+    assert res.json()["path"] == "hello.txt"
+    assert (root / "hello.txt").is_file()
+
+
+def test_rename_can_change_only_the_case(root: Path) -> None:
+    client = TestClient(create_app(build_mounts([root]), allow_edit=True))
+    res = client.post(
+        "/api/rename",
+        params={"root": "docs"},
+        json={"path": "hello.txt", "name": "HELLO.TXT"},
+    )
+    assert res.status_code == 200
+    assert "HELLO.TXT" in os.listdir(root)
+
+
+def test_rename_rejects_conflicts_and_bad_names(root: Path) -> None:
+    client = TestClient(create_app(build_mounts([root]), allow_edit=True))
+    conflict = client.post(
+        "/api/rename",
+        params={"root": "docs"},
+        json={"path": "hello.txt", "name": "pixel.png"},
+    )
+    assert conflict.status_code == 409
+
+    root_rename = client.post(
+        "/api/rename",
+        params={"root": "docs"},
+        json={"path": "", "name": "renamed"},
+    )
+    assert root_rename.status_code == 400
+
+    for bad in ("../x", "a/b", "a\\b", "a:b", "..", " padded"):
+        res = client.post(
+            "/api/rename",
+            params={"root": "docs"},
+            json={"path": "hello.txt", "name": bad},
+        )
+        assert res.status_code == 400, bad
+
+
+def test_ignore_hides_files_and_directories(root: Path) -> None:
+    (root / "node_modules").mkdir()
+    (root / "node_modules" / "dep.js").write_text("x\n", encoding="utf-8")
+    (root / "debug.log").write_text("log\n", encoding="utf-8")
+    client = TestClient(
+        create_app(build_mounts([root]), ignore=["node_modules", "*.log"])
+    )
+
+    names = [
+        item["name"]
+        for item in client.get("/api/list", params={"root": "docs", "path": ""}).json()[
+            "items"
+        ]
+    ]
+    assert "node_modules" not in names
+    assert "debug.log" not in names
+    assert "hello.txt" in names
+
+    assert (
+        client.get("/api/stat", params={"root": "docs", "path": "debug.log"}).status_code
+        == 404
+    )
+    assert (
+        client.get(
+            "/api/stat", params={"root": "docs", "path": "node_modules/dep.js"}
+        ).status_code
+        == 404
+    )
+    assert client.get("/raw/docs/debug.log").status_code == 404
+
+    search = client.get("/api/search", params={"root": "docs", "q": "dep"}).json()
+    assert search["items"] == []
+    found = client.get("/api/search", params={"root": "docs", "q": "debug"}).json()
+    assert found["items"] == []
+
+
+def test_ignore_matches_relative_paths(root: Path) -> None:
+    generated = root / "src" / "generated"
+    generated.mkdir(parents=True)
+    (generated / "api.ts").write_text("x\n", encoding="utf-8")
+    client = TestClient(create_app(build_mounts([root]), ignore=["src/generated"]))
+
+    assert client.get("/api/stat", params={"root": "docs", "path": "src"}).status_code == 200
+    items = client.get("/api/list", params={"root": "docs", "path": "src"}).json()["items"]
+    assert items == []
+    assert (
+        client.get("/api/stat", params={"root": "docs", "path": "src/generated"}).status_code
+        == 404
+    )
+
+
+def test_ignored_names_cannot_be_uploaded_or_renamed(root: Path) -> None:
+    client = TestClient(
+        create_app(
+            build_mounts([root]), allow_edit=True, allow_upload=True, ignore=["*.log"]
+        )
+    )
+    uploaded = client.post(
+        "/api/upload",
+        params={"root": "docs", "path": ""},
+        files=[("files", ("debug.log", b"x"))],
+    )
+    assert uploaded.status_code == 403
+    assert not (root / "debug.log").exists()
+
+    renamed = client.post(
+        "/api/rename",
+        params={"root": "docs"},
+        json={"path": "hello.txt", "name": "hello.log"},
+    )
+    assert renamed.status_code == 403
+    assert (root / "hello.txt").is_file()
+
+
 def test_mount_names_are_unique(tmp_path: Path) -> None:
     first = tmp_path / "a" / "shared"
     second = tmp_path / "b" / "shared"

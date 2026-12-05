@@ -24,6 +24,7 @@ from .fs import (
     decode_text,
     encode_text,
     file_ext,
+    is_ignored,
     kind_for,
     looks_binary,
     mime_for,
@@ -83,11 +84,28 @@ def _resolve(mount: Mount, rel: str) -> Path:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
-def _existing(mount: Mount, rel: str) -> Path:
+def _existing(request: Request, mount: Mount, rel: str) -> Path:
     target = _resolve(mount, rel)
     if not target.exists():
         raise HTTPException(status_code=404, detail=f"Not found: {rel or '/'}")
+    if _hidden(request, mount, target):
+        # Paths dropped with --ignore are invisible everywhere.
+        raise HTTPException(status_code=404, detail=f"Not found: {rel or '/'}")
     return target
+
+
+def _hidden(request: Request, mount: Mount, target: Path) -> bool:
+    """True for paths excluded through ``--ignore``."""
+    rel = mount.relative(target) if target != mount.path else ""
+    return is_ignored(_settings(request).ignore, rel)
+
+
+def _child_rel(base: Path, dirpath: str, name: str) -> str:
+    """Mount-relative posix path of ``name`` inside an ``os.walk`` folder."""
+    rel = Path(dirpath).relative_to(base).as_posix()
+    if not rel or rel == ".":
+        return name
+    return f"{rel}/{name}"
 
 
 def _entry(mount: Mount, path: Path) -> dict:
@@ -151,6 +169,11 @@ class LoginPayload(BaseModel):
 
 class UploadCheckPayload(BaseModel):
     paths: List[str] = []
+
+
+class RenamePayload(BaseModel):
+    path: str
+    name: str
 
 
 _NO_STORE = {"Cache-Control": "no-store"}
@@ -264,10 +287,12 @@ def list_roots(request: Request):
 
 @router.get("/api/list")
 def list_directory(request: Request, root: str, path: str = ""):
+    settings = _settings(request)
     mount = _mount(request, root)
-    target = _existing(mount, path)
+    target = _existing(request, mount, path)
     if not target.is_dir():
         raise HTTPException(status_code=400, detail="Not a directory")
+    base_rel = mount.relative(target) if target != mount.path else ""
     try:
         entries = list(os.scandir(target))
     except OSError as exc:
@@ -283,10 +308,13 @@ def list_directory(request: Request, root: str, path: str = ""):
             continue
         if _entry_escapes(mount, entry):
             continue
+        item_rel = f"{base_rel}/{entry.name}" if base_rel else entry.name
+        if is_ignored(settings.ignore, item_rel):
+            continue
         items.append(
             {
                 "name": entry.name,
-                "path": f"{path.strip('/')}/{entry.name}".strip("/") if path.strip("/") else entry.name,
+                "path": item_rel,
                 "type": "dir" if is_dir else "file",
                 "kind": kind_for(entry.name, is_dir),
                 "size": 0 if is_dir else stat.st_size,
@@ -294,14 +322,13 @@ def list_directory(request: Request, root: str, path: str = ""):
             }
         )
     items.sort(key=lambda item: (item["type"] != "dir", item["name"].lower()))
-    rel = mount.relative(target) if target != mount.path else ""
     parent = ""
-    if rel:
-        parent = rel.rsplit("/", 1)[0] if "/" in rel else ""
+    if base_rel:
+        parent = base_rel.rsplit("/", 1)[0] if "/" in base_rel else ""
     return _revalidated(
         {
             "root": root,
-            "path": rel,
+            "path": base_rel,
             "parent": parent,
             "items": items,
         }
@@ -312,7 +339,7 @@ def list_directory(request: Request, root: str, path: str = ""):
 def stat_path(request: Request, root: str, path: str):
     settings = _settings(request)
     mount = _mount(request, root)
-    target = _existing(mount, path)
+    target = _existing(request, mount, path)
     try:
         stat = target.stat()
     except OSError as exc:
@@ -364,7 +391,7 @@ def stat_path(request: Request, root: str, path: str):
 @router.get("/api/text")
 def read_text(request: Request, root: str, path: str):
     mount = _mount(request, root)
-    target = _existing(mount, path)
+    target = _existing(request, mount, path)
     if not target.is_file():
         raise HTTPException(status_code=400, detail="Not a file")
     try:
@@ -462,7 +489,7 @@ def read_text_chunk(
     reading or transferring the whole file.
     """
     mount = _mount(request, root)
-    target = _existing(mount, path)
+    target = _existing(request, mount, path)
     if not target.is_file():
         raise HTTPException(status_code=400, detail="Not a file")
     if offset < 0:
@@ -584,7 +611,7 @@ def write_text(request: Request, payload: SavePayload, root: str, path: str):
             detail="Editing is disabled. Restart with --edit to enable it.",
         )
     mount = _mount(request, root)
-    target = _existing(mount, path)
+    target = _existing(request, mount, path)
     if not target.is_file():
         raise HTTPException(status_code=400, detail="Not a file")
     current = target.stat()
@@ -623,6 +650,55 @@ def write_text(request: Request, payload: SavePayload, root: str, path: str):
     }
 
 
+@router.post("/api/rename")
+def rename_path(request: Request, payload: RenamePayload, root: str):
+    """Rename a file or folder in place (same parent directory)."""
+    settings = _settings(request)
+    if not settings.allow_edit:
+        raise HTTPException(
+            status_code=403,
+            detail="Renaming is disabled. Restart with --edit to enable it.",
+        )
+    mount = _mount(request, root)
+    source = _existing(request, mount, payload.path)
+    if source == mount.path:
+        raise HTTPException(status_code=400, detail="The shared root cannot be renamed")
+    name = payload.name
+    if (
+        not name
+        or name != name.strip()
+        or name in (".", "..")
+        or any(char in name for char in ("/", "\\", ":", "\x00"))
+    ):
+        raise HTTPException(status_code=400, detail=f"Invalid name: {name!r}")
+    parent_rel = mount.relative(source.parent) if source.parent != mount.path else ""
+    target_rel = f"{parent_rel}/{name}" if parent_rel else name
+    if is_ignored(settings.ignore, target_rel):
+        raise HTTPException(
+            status_code=403, detail=f"Name is excluded by --ignore: {target_rel}"
+        )
+    target = source.parent / name
+    if target.exists():
+        # Windows allows changing only the case of a name: that is the same
+        # entry, not a conflict. Keep the requested spelling for the rename
+        # call, because Path.resolve() canonicalises the on-disk case.
+        try:
+            same_entry = os.path.samefile(source, target)
+        except OSError:
+            same_entry = False
+        if not same_entry:
+            raise HTTPException(status_code=409, detail=f"Already exists: {target_rel}")
+    if name == source.name:
+        return {"ok": True, "path": mount.relative(source), "name": source.name}
+    try:
+        source.rename(target)
+    except OSError as exc:
+        raise HTTPException(
+            status_code=500, detail=_os_detail(request, exc, "Cannot rename")
+        ) from exc
+    return {"ok": True, "path": mount.relative(target), "name": target.name}
+
+
 @router.post("/api/upload/check")
 def check_upload_targets(
     request: Request,
@@ -638,7 +714,7 @@ def check_upload_targets(
             detail="Uploading is disabled. Restart with --edit to enable it.",
         )
     mount = _mount(request, root)
-    folder = _existing(mount, path)
+    folder = _existing(request, mount, path)
     if not folder.is_dir():
         raise HTTPException(status_code=400, detail="Upload target is not a directory")
     folder_rel = mount.relative(folder) if folder != mount.path else ""
@@ -646,6 +722,11 @@ def check_upload_targets(
     for name in payload.paths:
         rel = _safe_upload_name(name)
         target_rel = f"{folder_rel}/{rel}" if folder_rel else rel
+        if is_ignored(settings.ignore, target_rel):
+            raise HTTPException(
+                status_code=403,
+                detail=f"Path is excluded by --ignore: {target_rel}",
+            )
         if _resolve(mount, target_rel).exists():
             conflicts.append(target_rel)
     return {"conflicts": conflicts}
@@ -665,17 +746,25 @@ async def upload_files(
             detail="Uploading is disabled. Restart with --edit to enable it.",
         )
     mount = _mount(request, root)
-    folder = _existing(mount, path)
+    folder = _existing(request, mount, path)
     if not folder.is_dir():
         raise HTTPException(status_code=400, detail="Upload target is not a directory")
     folder_rel = mount.relative(folder) if folder != mount.path else ""
-    saved = []
+    plan = []
     for upload in files:
         rel = _safe_upload_name(upload.filename or "upload.bin")
         target_rel = f"{folder_rel}/{rel}" if folder_rel else rel
+        if is_ignored(settings.ignore, target_rel):
+            raise HTTPException(
+                status_code=403,
+                detail=f"Path is excluded by --ignore: {target_rel}",
+            )
         target = _resolve(mount, target_rel)
         if target.is_dir():
             raise HTTPException(status_code=409, detail=f"Is a directory: {target_rel}")
+        plan.append((upload, target_rel, target))
+    saved = []
+    for upload, target_rel, target in plan:
         target.parent.mkdir(parents=True, exist_ok=True)
         written = 0
         with target.open("wb") as handle:
@@ -696,6 +785,7 @@ def search_files(request: Request, root: str, q: str = "", limit: int = 200):
     if not query:
         return _revalidated({"items": [], "truncated": False})
     mount = _mount(request, root)
+    patterns = _settings(request).ignore
     limit = max(1, min(limit, 1000))
     base = mount.path
     results = []
@@ -713,6 +803,7 @@ def search_files(request: Request, root: str, q: str = "", limit: int = 200):
                 if not name.startswith(".")
                 and name not in SEARCH_SKIP_DIRS
                 and mount.contains(Path(dirpath) / name)
+                and not is_ignored(patterns, _child_rel(base, dirpath, name))
             )
         for name in dirnames + filenames:
             scanned += 1
@@ -723,6 +814,8 @@ def search_files(request: Request, root: str, q: str = "", limit: int = 200):
                 continue
             full = Path(dirpath) / name
             if full.is_symlink() and not mount.contains(full):
+                continue
+            if is_ignored(patterns, _child_rel(base, dirpath, name)):
                 continue
             is_dir = name in dirnames
             try:
