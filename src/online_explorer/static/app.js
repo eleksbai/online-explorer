@@ -607,22 +607,15 @@
           navigate(root, path);
           return;
         }
-        const opening = !treeState.expanded.has(keyOf(path, root));
         if (event.target.closest('.twisty')) {
+          // The twisty only collapses/expands the branch; it never navigates.
           event.stopPropagation();
-          toggleDir(root, path, opening);
+          toggleDir(root, path);
           return;
         }
-        if (row.dataset.root === '1' && root !== state.root) {
-          // Clicking another mount makes it active; the directory view opens it.
-          navigate(root, path);
-          return;
-        }
-        toggleDir(root, path, opening);
-        // Clicking a row toggles it: expanding also opens the directory, while
-        // collapsing is local and must not fetch or navigate (the tree would
-        // otherwise be expanded again by the directory view).
-        if (opening && (root !== state.root || path !== state.path)) navigate(root, path);
+        // Clicking the row opens the directory and reloads it; the tree
+        // expands along the way through renderDirView -> ensureExpanded.
+        navigate(root, path);
       });
     });
   }
