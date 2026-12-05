@@ -603,11 +603,12 @@
         const root = row.dataset.nodeRoot;
         const isDir = row.dataset.type === 'dir';
         const path = row.dataset.path;
-        if (!isDir) {
-          navigate(root, path);
-          return;
-        }
-        if (event.target.closest('.twisty')) {
+        // Modified clicks on the link fall through to the browser so that
+        // Ctrl/⌘-click and "open in new tab" keep their native behaviour.
+        const modified = event.metaKey || event.ctrlKey || event.shiftKey || event.altKey;
+        if (event.target.closest('.tree-link') && modified) return;
+        event.preventDefault();
+        if (isDir && event.target.closest('.twisty')) {
           // The twisty only collapses/expands the branch; it never navigates.
           event.stopPropagation();
           toggleDir(root, path);
@@ -641,7 +642,10 @@
     const rowIcon = isRoot
       ? `<span class="file-ico" style="color:var(--folder)">${icon(root === state.root ? 'folder-open' : 'folder')}</span>`
       : fileIcon(item);
-    row.innerHTML = `${twisty}${rowIcon}<span class="tree-name">${esc(item.name)}</span>`;
+    // The label is a real link so the browser context menu can open the
+    // node in a new tab; clicks are intercepted to stay inside the SPA.
+    const href = fileUrl(root, item.path);
+    row.innerHTML = `${twisty}<a class="tree-link" href="${href}" draggable="false">${rowIcon}<span class="tree-name">${esc(item.name)}</span></a>`;
     wrapper.appendChild(row);
 
     if (isDir && expanded) {
@@ -946,6 +950,11 @@
       }
     }
     try {
+      if (stat.kind === 'image') {
+        await copyImage();
+        toast('图片已复制', 'success');
+        return;
+      }
       // Fetch the raw file in the browser so copying needs no API support.
       const res = await fetch(rawUrl(stat.path, stat.mtime));
       if (res.status === 401) {
@@ -953,59 +962,32 @@
         throw new Error('登录状态已失效');
       }
       if (!res.ok) throw new Error(`读取文件失败 (${res.status})`);
-      const blob = await res.blob();
-      if (TEXT_KINDS.includes(stat.kind)) {
-        await copyText(await blob.text());
-        toast('内容已复制', 'success');
-      } else if (blob.type.startsWith('image/') || stat.kind === 'image') {
-        // Mirror the browser's "copy image": always put a PNG on the clipboard.
-        await copyImage(blob);
-        toast('图片已复制', 'success');
-      } else {
-        throw new Error('浏览器不支持复制该文件类型');
-      }
+      if (!TEXT_KINDS.includes(stat.kind)) throw new Error('浏览器不支持复制该文件类型');
+      await copyText(await res.text());
+      toast('内容已复制', 'success');
     } catch (err) {
       toast(`复制失败：${err.message || '未知错误'}`, 'error', 5000);
     }
   }
 
-  async function copyImage(blob) {
-    if (!window.ClipboardItem || !navigator.clipboard || !navigator.clipboard.write) {
-      throw new Error('浏览器不支持复制图片');
+  // Copy the image straight from the <img> already on screen: the bitmap is
+  // decoded, and the clipboard only accepts PNG, so a canvas round-trip is all
+  // that is needed.
+  async function copyImage() {
+    const img = $('.media-stage img');
+    if (!img) throw new Error('图片尚未加载完成');
+    if (!window.ClipboardItem || !navigator.clipboard) {
+      throw new Error('当前环境无法访问剪贴板（需 HTTPS 或 localhost）');
     }
-    const png = blob.type === 'image/png' ? blob : await imageToPng(blob);
-    await navigator.clipboard.write([new ClipboardItem({ 'image/png': png })]);
-  }
-
-  async function imageToPng(blob) {
-    // Decode through <img> so bitmap and SVG sources both work like the
-    // browser's native copy-image action.
-    const url = URL.createObjectURL(blob);
-    let img;
-    try {
-      img = await new Promise((resolve, reject) => {
-        const node = new Image();
-        node.onload = () => resolve(node);
-        node.onerror = () => reject(new Error('图片解码失败'));
-        node.src = url;
-      });
-    } catch (err) {
-      throw err instanceof Error ? err : new Error('图片解码失败');
-    } finally {
-      URL.revokeObjectURL(url);
-    }
-    const width = img.naturalWidth || img.width;
-    const height = img.naturalHeight || img.height;
-    if (!width || !height) throw new Error('图片尺寸无效');
+    if (!img.complete) await img.decode();
+    if (!img.naturalWidth || !img.naturalHeight) throw new Error('图片尚未加载完成');
     const canvas = document.createElement('canvas');
-    canvas.width = width;
-    canvas.height = height;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) throw new Error('图片格式转换失败');
-    ctx.drawImage(img, 0, 0);
+    canvas.width = img.naturalWidth;
+    canvas.height = img.naturalHeight;
+    canvas.getContext('2d').drawImage(img, 0, 0);
     const png = await new Promise((resolve) => canvas.toBlob(resolve, 'image/png'));
-    if (!png) throw new Error('图片格式转换失败');
-    return png;
+    if (!png) throw new Error('图片转换失败');
+    await navigator.clipboard.write([new ClipboardItem({ 'image/png': png })]);
   }
 
   function statusBar(stat, chips = []) {
@@ -1134,11 +1116,97 @@
     img.src = rawUrl(stat.path, stat.mtime);
     img.alt = stat.name;
     img.className = 'zoomable';
-    img.addEventListener('click', () => stage.classList.toggle('actual-size'));
+    img.draggable = false;
     stage.appendChild(img);
     shell.appendChild(stage);
+    bindImageZoom(stage, img);
     const dims = stat.image ? `${stat.image.width} × ${stat.image.height} px` : null;
     shell.appendChild(statusBar(stat, [dims, stat.image ? stat.image.format : null]));
+  }
+
+  // The stage behaves like a viewer: the wheel zooms around the cursor and a
+  // held left button pans, so no scrollbars are needed. A click without any
+  // dragging still toggles between fit-to-window and actual size.
+  const IMAGE_ZOOM_MIN = 0.1;
+  const IMAGE_ZOOM_MAX = 20;
+
+  function bindImageZoom(stage, img) {
+    const view = { scale: 1, x: 0, y: 0 };
+    let drag = null;
+    let swallowClick = false;
+
+    const apply = () => {
+      img.style.transform = `translate3d(${view.x}px, ${view.y}px, 0) scale(${view.scale})`;
+    };
+
+    stage.addEventListener('wheel', (event) => {
+      // Always claim the wheel so the page never scrolls under the image.
+      event.preventDefault();
+      if (!img.naturalWidth) return;
+      const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? stage.clientHeight : 1;
+      const step = Math.exp(-event.deltaY * unit * 0.0015);
+      const next = Math.min(IMAGE_ZOOM_MAX, Math.max(IMAGE_ZOOM_MIN, view.scale * step));
+      if (next === view.scale) return;
+      const rect = img.getBoundingClientRect();
+      const dx = event.clientX - (rect.left + rect.width / 2);
+      const dy = event.clientY - (rect.top + rect.height / 2);
+      const ratio = next / view.scale;
+      // Pin the point under the cursor while the scale changes.
+      view.x += dx * (1 - ratio);
+      view.y += dy * (1 - ratio);
+      view.scale = next;
+      apply();
+    }, { passive: false });
+
+    stage.addEventListener('pointerdown', (event) => {
+      if (event.button !== 0 || !img.naturalWidth) return;
+      drag = {
+        id: event.pointerId,
+        startX: event.clientX,
+        startY: event.clientY,
+        originX: view.x,
+        originY: view.y,
+        moved: false,
+      };
+      try { stage.setPointerCapture(event.pointerId); } catch (err) { /* ignore */ }
+      stage.classList.add('panning');
+    });
+
+    stage.addEventListener('pointermove', (event) => {
+      if (!drag || event.pointerId !== drag.id) return;
+      const dx = event.clientX - drag.startX;
+      const dy = event.clientY - drag.startY;
+      if (!drag.moved && Math.abs(dx) + Math.abs(dy) < 4) return; // keep tiny jitters clickable
+      drag.moved = true;
+      view.x = drag.originX + dx;
+      view.y = drag.originY + dy;
+      apply();
+    });
+
+    const endDrag = (event) => {
+      if (!drag || event.pointerId !== drag.id) return;
+      if (drag.moved) {
+        swallowClick = true;
+        // If the browser skips the click after the drag, don't eat the next one.
+        setTimeout(() => { swallowClick = false; }, 250);
+      }
+      drag = null;
+      stage.classList.remove('panning');
+      try {
+        if (stage.hasPointerCapture(event.pointerId)) stage.releasePointerCapture(event.pointerId);
+      } catch (err) { /* ignore */ }
+    };
+    stage.addEventListener('pointerup', endDrag);
+    stage.addEventListener('pointercancel', endDrag);
+
+    img.addEventListener('click', () => {
+      if (swallowClick) { swallowClick = false; return; }
+      stage.classList.toggle('actual-size');
+      view.scale = 1;
+      view.x = 0;
+      view.y = 0;
+      apply();
+    });
   }
 
   function renderVideo(shell, stat) {
