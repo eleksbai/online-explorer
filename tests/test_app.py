@@ -641,6 +641,65 @@ def test_ignored_names_cannot_be_uploaded_or_renamed(root: Path) -> None:
     assert (root / "hello.txt").is_file()
 
 
+def test_delete_disabled_by_default(client: TestClient) -> None:
+    res = client.post("/api/delete", params={"root": "docs"}, json={"path": "hello.txt"})
+    assert res.status_code == 403
+    assert (client.app.state.mounts["docs"].path / "hello.txt").is_file()
+
+
+def test_delete_removes_files_and_directories(root: Path) -> None:
+    client = TestClient(create_app(build_mounts([root]), allow_edit=True))
+    removed_file = client.post(
+        "/api/delete", params={"root": "docs"}, json={"path": "hello.txt"}
+    )
+    assert removed_file.status_code == 200
+    assert removed_file.json()["type"] == "file"
+    assert removed_file.json()["parent"] == ""
+    assert not (root / "hello.txt").exists()
+
+    removed_dir = client.post(
+        "/api/delete", params={"root": "docs"}, json={"path": "sub"}
+    )
+    assert removed_dir.status_code == 200
+    assert removed_dir.json()["type"] == "dir"
+    assert not (root / "sub").exists()
+
+
+def test_delete_rejects_root_and_missing_paths(root: Path) -> None:
+    client = TestClient(create_app(build_mounts([root]), allow_edit=True))
+    assert (
+        client.post("/api/delete", params={"root": "docs"}, json={"path": ""}).status_code
+        == 400
+    )
+    assert (
+        client.post(
+            "/api/delete", params={"root": "docs"}, json={"path": "ghost.txt"}
+        ).status_code
+        == 404
+    )
+    assert root.is_dir()
+
+
+def test_delete_handles_read_only_entries(root: Path) -> None:
+    locked = root / "locked"
+    locked.mkdir()
+    inner = locked / "inner.txt"
+    inner.write_text("x\n", encoding="utf-8")
+    os.chmod(inner, 0o444)
+    client = TestClient(create_app(build_mounts([root]), allow_edit=True))
+    res = client.post("/api/delete", params={"root": "docs"}, json={"path": "locked"})
+    assert res.status_code == 200
+    assert not locked.exists()
+
+
+def test_ignored_paths_cannot_be_deleted(root: Path) -> None:
+    (root / "debug.log").write_text("log\n", encoding="utf-8")
+    client = TestClient(create_app(build_mounts([root]), allow_edit=True, ignore=["*.log"]))
+    res = client.post("/api/delete", params={"root": "docs"}, json={"path": "debug.log"})
+    assert res.status_code == 404
+    assert (root / "debug.log").is_file()
+
+
 def test_mount_names_are_unique(tmp_path: Path) -> None:
     first = tmp_path / "a" / "shared"
     second = tmp_path / "b" / "shared"

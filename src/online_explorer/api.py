@@ -6,6 +6,8 @@ import hashlib
 import json
 import os
 import shutil
+import stat
+import sys
 import tempfile
 import time
 from pathlib import Path
@@ -141,6 +143,20 @@ def _os_detail(request: Request, exc: OSError, action: str) -> str:
     return _public_text(request, f"{action}: {exc}")
 
 
+def _rmtree_retry(func, path, _exc) -> None:
+    """Clear the read-only flag and retry (Windows locks such entries)."""
+    os.chmod(path, stat.S_IWRITE)
+    func(path)
+
+
+#: ``shutil.rmtree`` renamed ``onerror`` to ``onexc`` in Python 3.12.
+_RMTREE_KWARGS = (
+    {"onexc": _rmtree_retry}
+    if sys.version_info >= (3, 12)
+    else {"onerror": _rmtree_retry}
+)
+
+
 def _safe_upload_name(name: str) -> str:
     parts = [part for part in name.replace("\\", "/").split("/") if part not in ("", ".", "..")]
     if not parts:
@@ -174,6 +190,10 @@ class UploadCheckPayload(BaseModel):
 class RenamePayload(BaseModel):
     path: str
     name: str
+
+
+class DeletePayload(BaseModel):
+    path: str
 
 
 _NO_STORE = {"Cache-Control": "no-store"}
@@ -697,6 +717,46 @@ def rename_path(request: Request, payload: RenamePayload, root: str):
             status_code=500, detail=_os_detail(request, exc, "Cannot rename")
         ) from exc
     return {"ok": True, "path": mount.relative(target), "name": target.name}
+
+
+@router.post("/api/delete")
+def delete_path(request: Request, payload: DeletePayload, root: str):
+    """Delete a file or a folder including everything inside it."""
+    settings = _settings(request)
+    if not settings.allow_edit:
+        raise HTTPException(
+            status_code=403,
+            detail="Deleting is disabled. Restart with --edit to enable it.",
+        )
+    mount = _mount(request, root)
+    target = _existing(request, mount, payload.path)
+    if target == mount.path:
+        raise HTTPException(status_code=400, detail="The shared root cannot be deleted")
+    rel = mount.relative(target)
+    parent_rel = mount.relative(target.parent) if target.parent != mount.path else ""
+    is_dir = target.is_dir()
+    try:
+        if is_dir:
+            shutil.rmtree(target, **_RMTREE_KWARGS)
+        else:
+            try:
+                target.unlink()
+            except PermissionError:
+                # A read-only file cannot be unlinked on Windows; clear the
+                # flag once and retry instead of failing the whole request.
+                os.chmod(target, stat.S_IWRITE)
+                target.unlink()
+    except OSError as exc:
+        raise HTTPException(
+            status_code=500, detail=_os_detail(request, exc, "Cannot delete")
+        ) from exc
+    return {
+        "ok": True,
+        "path": rel,
+        "parent": parent_rel,
+        "name": target.name,
+        "type": "dir" if is_dir else "file",
+    }
 
 
 @router.post("/api/upload/check")

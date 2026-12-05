@@ -107,14 +107,14 @@ def print_banner(
     else:
         print(f"  {colours.green('Auth')}    {colours.dim('disabled')}")
     if not allow_modify:
-        print(colours.dim("  Tip: pass -E/--edit to enable editing and uploading."))
+        print(colours.dim("  Tip: pass -E/--edit to enable editing, uploading and deleting."))
     exposed = host not in ("127.0.0.1", "localhost", "::1")
     if exposed and password_required:
         print(colours.dim("  Network access is protected by the access password."))
     if exposed and allow_modify and not password_required:
         print(
             colours.red(
-                "  Warning: editing and uploading are enabled without a password."
+                "  Warning: editing, uploading and deleting are enabled without a password."
             )
         )
     print(colours.dim("  Press Ctrl+C to stop."))
@@ -125,7 +125,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="online-explorer",
         description=(
-            "Browse, preview, edit and upload files from a browser. "
+            "Browse, preview, edit, upload, rename and delete files from a browser. "
             "A batteries-included replacement for `python -m http.server`."
         ),
         epilog=(
@@ -156,7 +156,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "-E", "--edit", action="store_true",
-        help="allow editing and uploading files from the browser (default: off)",
+        help="allow editing, uploading, renaming and deleting files from the "
+        "browser (default: off)",
     )
     parser.add_argument(
         "-P", "--password", nargs="?", const=_PASSWORD_PROMPT, default=None,

@@ -31,6 +31,7 @@
     download: '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m7 10 5 5 5-5"/><path d="M12 15V3"/>',
     edit: '<path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.12 2.12 0 0 1 3 3L12 15l-4 1 1-4Z"/>',
     rename: '<path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/>',
+    trash: '<path d="M3 6h18"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/><path d="M10 11v6M14 11v6"/>',
     info: '<circle cx="12" cy="12" r="10"/><path d="M12 16v-4M12 8h.01"/>',
     upload: '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m17 8-5-5-5 5"/><path d="M12 3v12"/>',
     copy: '<rect x="8" y="8" width="14" height="14" rx="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/>',
@@ -879,9 +880,11 @@
         add('edit', '编辑', 'edit', state.editing ? 'on' : '');
       }
       if (canRename(stat)) add('rename', '重命名', 'rename');
+      if (canDelete(stat)) add('delete', '删除', 'delete', 'danger');
       add('info', '属性', 'info');
     } else if (stat && stat.type === 'dir') {
       if (canRename(stat)) add('rename', '重命名', 'rename');
+      if (canDelete(stat)) add('delete', '删除', 'delete', 'danger');
       add('info', '属性', 'info');
     }
     add('link', '链接', 'copy-link');
@@ -911,6 +914,8 @@
       copyFileContent(stat);
     } else if (action === 'rename') {
       renameEntry(stat);
+    } else if (action === 'delete') {
+      deleteEntry(stat);
     } else if (action === 'info') {
       openInfo(state.path);
     } else if (action === 'copy-link') {
@@ -1043,14 +1048,15 @@
         ? `<button class="icon-btn" data-act="download" title="下载">${icon('download')}</button>`
         : '') +
         (state.capabilities.edit
-          ? `<button class="icon-btn" data-act="rename" title="重命名">${icon('rename')}</button>`
+          ? `<button class="icon-btn" data-act="rename" title="重命名">${icon('rename')}</button>` +
+            `<button class="icon-btn danger" data-act="delete" title="删除">${icon('trash')}</button>`
           : '') +
         `<button class="icon-btn" data-act="info" title="属性">${icon('info')}</button>`;
       return `<div class="file-row" data-path="${esc(item.path)}" data-type="${item.type}">` +
         `<div class="fr-name">${fileIcon(item)}<span class="fr-name-text">${esc(item.name)}</span></div>` +
         `<span class="fr-size">${item.type === 'dir' ? '—' : esc(fmtSize(item.size))}</span>` +
         `<span class="fr-time" title="${esc(fmtDate(item.mtime))}">${esc(fmtRelative(item.mtime))}</span>` +
-        `<span class="fr-actions">${acts}<button class="icon-btn" data-act="info" title="属性">${icon('info')}</button></span>` +
+        `<span class="fr-actions">${acts}</span>` +
         '</div>';
     }).join('');
 
@@ -1071,6 +1077,9 @@
           else if (btn.dataset.act === 'rename') {
             const item = data.items.find((entry) => entry.path === row.dataset.path);
             if (item) renameEntry(item);
+          } else if (btn.dataset.act === 'delete') {
+            const item = data.items.find((entry) => entry.path === row.dataset.path);
+            if (item) deleteEntry(item);
           } else if (btn.dataset.act === 'download') {
             const item = data.items.find((entry) => entry.path === row.dataset.path);
             window.location.href = rawUrl(row.dataset.path, item ? item.mtime : null, 'download=1');
@@ -2115,28 +2124,39 @@
     }
   }
 
-  // ---------------------------------------------------------- rename
+  // ---------------------------------------------------------- rename / delete
 
   let dialogCancel = null;
 
-  // Lightweight single-field dialog; resolves with the trimmed value or null
-  // when the user cancels (button, backdrop click or Esc).
-  function promptDialog({ title, hint, value = '', okLabel = '确定', validate }) {
+  // Lightweight dialog: in input mode it resolves with the trimmed value, in
+  // confirm mode with `true`; both resolve null when the user cancels
+  // (button, backdrop click or Esc).
+  function promptDialog({ title, hint, value = '', okLabel = '确定', validate, message = '', withInput = true, danger = false }) {
     const mask = $('#dialog-mask');
     const form = $('#dialog-form');
     const input = $('#dialog-input');
     const error = $('#dialog-error');
     const ok = $('#dialog-ok');
     const hintEl = $('#dialog-hint');
+    const messageEl = $('#dialog-message');
     $('#dialog-title').textContent = title;
     hintEl.textContent = hint || '';
     hintEl.hidden = !hint;
+    messageEl.textContent = message;
+    messageEl.hidden = !message;
+    input.hidden = !withInput;
     error.hidden = true;
     error.textContent = '';
-    input.value = value;
+    input.value = withInput ? value : '';
     ok.textContent = okLabel;
+    ok.classList.toggle('primary', !danger);
+    ok.classList.toggle('danger', danger);
     mask.hidden = false;
     setTimeout(() => {
+      if (!withInput) {
+        ok.focus();
+        return;
+      }
       input.focus();
       // Select the base name so the extension survives a quick retype.
       const dot = value.lastIndexOf('.');
@@ -2154,10 +2174,14 @@
       };
       const onSubmit = (event) => {
         event.preventDefault();
+        if (!withInput) {
+          finish(true);
+          return;
+        }
         const next = input.value.trim();
-        const message = validate ? validate(next) : '';
-        if (message) {
-          error.textContent = message;
+        const problem = validate ? validate(next) : '';
+        if (problem) {
+          error.textContent = problem;
           error.hidden = false;
           input.focus();
           return;
@@ -2181,7 +2205,15 @@
     return '';
   }
 
+  function confirmDialog({ title, hint, message, okLabel = '确定' }) {
+    return promptDialog({ title, hint, message, okLabel, withInput: false, danger: true });
+  }
+
   function canRename(stat) {
+    return Boolean(state.capabilities.edit && stat && stat.path && !state.editing);
+  }
+
+  function canDelete(stat) {
     return Boolean(state.capabilities.edit && stat && stat.path && !state.editing);
   }
 
@@ -2226,6 +2258,61 @@
       }
     } catch (err) {
       toast(`重命名失败：${err.message}`, 'error', 5000);
+    }
+  }
+
+  function deleteEntry(stat) {
+    if (!stat || !stat.path) return;
+    if (!state.capabilities.edit) {
+      toast('删除功能未开启，请使用 --edit 启动', 'error');
+      return;
+    }
+    if (state.editing) {
+      toast('请先退出编辑再删除', 'info');
+      return;
+    }
+    const isDir = stat.type === 'dir';
+    confirmDialog({
+      title: isDir ? '删除文件夹' : '删除文件',
+      hint: stat.path,
+      message: isDir
+        ? '此操作无法撤销，文件夹及其全部内容都会被删除。'
+        : '此操作无法撤销，文件将被永久删除。',
+      okLabel: '删除',
+    }).then((ok) => {
+      if (ok) applyDelete(stat);
+    });
+  }
+
+  async function applyDelete(stat) {
+    const parent = parentOf(stat.path);
+    try {
+      await api(`/api/delete?root=${encodeURIComponent(state.root)}`, {
+        method: 'POST',
+        body: JSON.stringify({ path: stat.path }),
+      });
+      invalidateDir(parent);
+      if (stat.type === 'dir') {
+        // Forget the removed folder and everything cached below it.
+        const prefix = keyOf(stat.path);
+        Array.from(treeState.dirs.keys()).forEach((key) => {
+          if (key === prefix || key.startsWith(`${prefix}/`)) {
+            treeState.dirs.delete(key);
+            treeState.expanded.delete(key);
+          }
+        });
+      }
+      toast(`已删除 ${stat.name}`, 'success');
+      const removed = stat.path;
+      if (state.path === removed || state.path.startsWith(`${removed}/`)) {
+        // The open file/folder is gone: fall back to its parent directory.
+        await navigate(state.root, parent, { replace: true });
+      } else {
+        await renderCurrent();
+        if (state.path !== parent) await loadDir(state.root, parent, true);
+      }
+    } catch (err) {
+      toast(`删除失败：${err.message}`, 'error', 5000);
     }
   }
 
@@ -2334,6 +2421,7 @@
     const actions = [];
     if (stat.path && state.capabilities.edit) {
       actions.push(`<button class="btn small" data-rename type="button">${icon('rename')}重命名</button>`);
+      actions.push(`<button class="btn small danger" data-delete type="button">${icon('trash')}删除</button>`);
     }
     if (stat.type === 'file') {
       actions.push(`<a class="btn small" href="${rawUrl(stat.path, stat.mtime)}" target="_blank" rel="noopener">${icon('external')}新标签页打开</a>`);
@@ -2351,6 +2439,13 @@
       renameBtn.addEventListener('click', () => {
         closeDrawer();
         renameEntry(stat);
+      });
+    }
+    const deleteBtn = $('#drawer [data-delete]');
+    if (deleteBtn) {
+      deleteBtn.addEventListener('click', () => {
+        closeDrawer();
+        deleteEntry(stat);
       });
     }
     const title = $('#drawer .dh-title');

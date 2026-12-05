@@ -9,7 +9,7 @@
 [![Python versions](https://img.shields.io/pypi/pyversions/online-explorer.svg)](https://pypi.org/project/online-explorer/)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
-Turn any directory (or several at once) into a polished web file manager with a single command: a directory tree on the left, file previews on the right, URLs that map one-to-one to file paths, previews for common formats, file properties, and optional in-browser editing and uploads.
+Turn any directory (or several at once) into a polished web file manager with a single command: a directory tree on the left, file previews on the right, URLs that map one-to-one to file paths, previews for common formats, file properties, and optional in-browser editing, uploads, renaming and deletion.
 
 Read-only by default, listening on `0.0.0.0:8000` (same as `python -m http.server`); add `-H 127.0.0.1` for local-only access, or `--password` when sharing on a network.
 
@@ -26,8 +26,9 @@ Read-only by default, listening on `0.0.0.0:8000` (same as `python -m http.serve
 - **File properties**: click ⓘ for size, MIME type, permissions and timestamps; images add dimensions, format and aspect ratio; text adds encoding, line and character counts.
 - **Online editing (off by default)**: code/text previews and the editor show line numbers by default (click the gutter to hide them); the edit button toggles the editor and asks to save unsaved changes; `Ctrl+S` saves; external modifications are detected with a 409 conflict.
 - **Rename (off by default)**: rename files and folders from the toolbar, a listing row or the properties drawer; enabled by `--edit`, and existing names are rejected with a 409 conflict.
+- **Delete (off by default)**: remove files and folders (folders go with everything inside them) from the toolbar, a listing row or the properties drawer; enabled by `--edit`, and the UI asks for confirmation first.
 - **Uploads (off by default)**: button and drag-and-drop uploads, including whole folders (directory structure preserved); overwriting existing files asks for confirmation.
-- **Ignored paths**: `--ignore` hides matching files and directories from the tree, listings and search; globs can be repeated or comma-separated (e.g. `--ignore node_modules --ignore '*.log'`), and ignored paths cannot be opened, uploaded or renamed into.
+- **Ignored paths**: `--ignore` hides matching files and directories from the tree, listings and search; globs can be repeated or comma-separated (e.g. `--ignore node_modules --ignore '*.log'`), and ignored paths cannot be opened, uploaded or renamed into, or deleted.
 - **Light/dark theme**: follows the system, can be switched manually and is remembered.
 - **No imaging dependencies**: image dimensions come from a built-in header parser, no Pillow required.
 - **Optional access password (off by default)**: with `--password`, every file and API request requires the password first; the session lives in a browser cookie and ends when the browser closes, and the UI offers a lock action at any time.
@@ -63,7 +64,7 @@ online-explorer -p 8080
 # Mount several directories: the first one opens by default
 online-explorer ./docs ./assets ~/notes
 
-# Enable editing and uploading
+# Enable editing, uploading and deleting
 online-explorer . --edit
 
 # Hide noise from the tree, listings and search (repeatable / comma-separated globs)
@@ -101,7 +102,7 @@ The banner lists the address of every root:
 | `DIR ...` | Directories to share, one or more; defaults to the current directory; the first one is the default root |
 | `-p, --port PORT` | Port to listen on, default `8000` |
 | `-H, --host HOST` | Interface to bind, default `0.0.0.0` (all interfaces, like `python -m http.server`); use `127.0.0.1` for local-only access |
-| `-E, --edit` | Allow editing text files and uploading files in the browser (off by default) |
+| `-E, --edit` | Allow editing text files and uploading, renaming and deleting files in the browser (off by default) |
 | `--ignore PATTERN` | Hide matching files and directories from the tree, listings and search; repeat the flag or separate patterns with commas (globs such as `node_modules` or `*.log`) |
 | `-P, --password [PASSWORD]` | Require an access password; omitting the value prompts securely (recommended, so the password stays out of shell history) |
 | `--absolute` | Send absolute paths of shared directories and files to the browser (hidden by default, relative paths only) |
@@ -127,7 +128,7 @@ The banner lists the address of every root:
 ## Interface
 
 - **Left**: root switcher, file tree, live filter and global search; the sidebar is resizable and becomes a collapsible drawer on narrow screens.
-- **Right**: directory listing / file preview / editor, with breadcrumbs and toolbar actions (upload, download, copy content, edit, rename, properties, copy link, refresh).
+- **Right**: directory listing / file preview / editor, with breadcrumbs and toolbar actions (upload, download, copy content, edit, rename, delete, properties, copy link, refresh).
 - **File properties**: the toolbar ⓘ opens a drawer on the right; images include a thumbnail and dimensions; absolute paths are hidden unless the server is started with `--absolute`.
 - **Page title**: the browser tab shows the current relative path (e.g. `src/online_explorer/static`), or `Online Explorer` at a root.
 
@@ -156,7 +157,7 @@ So a normal refresh only pulls what changed, and everything else comes from the 
 
 ## Security notes
 
-- Listens on `0.0.0.0` by default: anyone who can reach the port on the same LAN can browse the shared directories, and with `--edit` can also modify files. Use it only on trusted networks and prefer `--password`.
+- Listens on `0.0.0.0` by default: anyone who can reach the port on the same LAN can browse the shared directories, and with `--edit` can also modify or delete files. Use it only on trusted networks and prefer `--password`.
 - API responses only contain relative paths by default: `/api/roots` and `/api/stat` never reveal on-disk locations, and paths inside error messages are rewritten to `/r/<root>/...`; pass `--absolute` if you really need them.
 - Add `-H 127.0.0.1` for local-only use. On Windows the firewall may prompt the first time you bind `0.0.0.0`; allow it to reach the app from other devices.
 - Every path is resolved and verified to stay inside its mount, blocking `..`, absolute paths, Windows drive letters and NTFS data streams; symlinks / Windows junctions pointing outside the shared tree are hidden from listings and search and cannot be accessed.
@@ -183,7 +184,7 @@ Layout:
 src/online_explorer/
 ├── cli.py          # CLI entry point and startup banner
 ├── app.py          # FastAPI app factory, SPA routes, raw file responses, session middleware
-├── api.py          # JSON API (session / list / stat / text / save / rename / upload / search)
+├── api.py          # JSON API (session / list / stat / text / save / rename / delete / upload / search)
 ├── auth.py         # password session tokens (in-memory, expiry and revocation)
 ├── fs.py           # mounts, path safety, ignore patterns, file classification, image sizes, text encodings
 └── static/         # frontend (plain HTML/CSS/JS, no build step)
