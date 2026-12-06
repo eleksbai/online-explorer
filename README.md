@@ -32,6 +32,7 @@ Read-only by default, listening on `0.0.0.0:8000` (same as `python -m http.serve
 - **Light/dark theme**: follows the system, can be switched manually and is remembered.
 - **No imaging dependencies**: image dimensions come from a built-in header parser, no Pillow required.
 - **Optional access password (off by default)**: with `--password`, every file and API request requires the password first; the session lives in a browser cookie and ends when the browser closes, and the UI offers a lock action at any time.
+- **Relaxed mode (optional)**: `--public-files` keeps direct `/raw/<root>/<file>` links open without a session, so third-party tools and APIs can fetch files by URL; directory browsing, the JSON API, properties and text previews still require the password.
 - **Security**: path traversal protection (`..`, absolute paths, drive letters, NTFS data streams, symlinks/junctions pointing outside), absolute paths are not exposed to the browser by default, optional access password, HTML previews run in a sandboxed iframe.
 
 ## Installation
@@ -76,6 +77,9 @@ online-explorer . -P my-secret
 # Without a value it prompts securely (no shell history entry)
 online-explorer . --password
 
+# Relaxed mode: keep the password, but leave /raw file links open for third-party clients
+online-explorer . --password --public-files
+
 # The module form works too
 python -m online_explorer .
 ```
@@ -105,6 +109,7 @@ The banner lists the address of every root:
 | `-E, --edit` | Allow editing text files and uploading, renaming and deleting files in the browser (off by default) |
 | `--ignore PATTERN` | Hide matching files and directories from the tree, listings and search; repeat the flag or separate patterns with commas (globs such as `node_modules` or `*.log`) |
 | `-P, --password [PASSWORD]` | Require an access password; omitting the value prompts securely (recommended, so the password stays out of shell history) |
+| `--public-files` | Relaxed auth: keep `/raw/<root>/<file>` links open without a password even when one is set, so third-party tools can fetch files by direct URL; directory browsing and the API stay protected |
 | `--absolute` | Send absolute paths of shared directories and files to the browser (hidden by default, relative paths only) |
 | `-V, --version` | Print the version |
 
@@ -162,6 +167,7 @@ So a normal refresh only pulls what changed, and everything else comes from the 
 - Add `-H 127.0.0.1` for local-only use. On Windows the firewall may prompt the first time you bind `0.0.0.0`; allow it to reach the app from other devices.
 - Every path is resolved and verified to stay inside its mount, blocking `..`, absolute paths, Windows drive letters and NTFS data streams; symlinks / Windows junctions pointing outside the shared tree are hidden from listings and search and cannot be accessed.
 - Password protection covers all `/api/*` and `/raw/*` requests (including images, video and other static content); without a session the page only loads the login screen. A successful login issues a random token in an `HttpOnly`, `SameSite=Strict` **session cookie** that ends with the browser and expires after 12 hours by default.
+- With `--public-files`, direct `/raw/<root>/<file>` links need no password: anyone who knows the exact URL can download that file. Directories, missing paths, unknown roots and paths hidden by `--ignore` still require the password, so hidden files never leak through status-code differences; make sure the shared directories hold nothing sensitive before enabling it.
 - The password is compared in plaintext and kept in memory, unencrypted: it only keeps casual visitors out and is no substitute for HTTPS or a real authentication system. Failed logins add a fixed delay to slow guessing.
 - HTML files preview inside a `sandbox` iframe; opening `/raw/...` directly behaves like `python -m http.server`.
 

@@ -125,6 +125,43 @@ def test_editing_still_requires_a_session(root: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
+# Public files (relaxed mode)
+# ---------------------------------------------------------------------------
+
+
+def test_public_files_opens_only_existing_raw_files(root: Path) -> None:
+    (root / "hidden.log").write_text("hidden\n", encoding="utf-8")
+    client = make_client(root, password="pw", public_files=True, ignore=["*.log"])
+
+    # Direct links to files work without a session.
+    assert client.get("/raw/docs/hello.txt").text.startswith("hello world")
+    assert client.get("/raw/docs/sub/note.md").text.startswith("# note")
+
+    # Everything else still needs the password.
+    for url in (
+        "/api/capabilities",
+        "/api/roots",
+        "/api/list?root=docs&path=",
+        "/api/text?root=docs&path=hello.txt",
+        "/raw/docs/sub",  # a directory is not a leaf file
+        "/raw/docs/missing.txt",  # missing files stay behind the password
+        "/raw/docs/hidden.log",  # --ignore paths never leak
+        "/raw/nope/hello.txt",  # unknown root
+    ):
+        assert client.get(url).status_code == 401, url
+
+    # Logging in restores the full API.
+    assert client.post("/api/session", json={"password": "pw"}).status_code == 200
+    assert client.get("/api/roots").status_code == 200
+
+
+def test_public_files_is_ignored_without_a_password(root: Path) -> None:
+    client = make_client(root, public_files=True)
+    assert client.get("/raw/docs/hello.txt").status_code == 200
+    assert client.get("/api/roots").status_code == 200
+
+
+# ---------------------------------------------------------------------------
 # Path containment
 # ---------------------------------------------------------------------------
 

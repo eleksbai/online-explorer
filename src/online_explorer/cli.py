@@ -78,6 +78,7 @@ def print_banner(
     port: int,
     allow_modify: bool,
     password_required: bool = False,
+    public_files: bool = False,
     expose_absolute_paths: bool = False,
     ignore: Sequence[str] = (),
 ) -> None:
@@ -103,14 +104,23 @@ def print_banner(
     if expose_absolute_paths:
         print(f"  {colours.green('Paths')}   {colours.yellow('absolute paths exposed')}")
     if password_required:
-        print(f"  {colours.green('Auth')}    {colours.green('password required')}")
+        label = "password required"
+        if public_files:
+            label += " (direct file links open)"
+        print(f"  {colours.green('Auth')}    {colours.green(label)}")
     else:
         print(f"  {colours.green('Auth')}    {colours.dim('disabled')}")
     if not allow_modify:
         print(colours.dim("  Tip: pass -E/--edit to enable editing, uploading and deleting."))
     exposed = host not in ("127.0.0.1", "localhost", "::1")
-    if exposed and password_required:
+    if exposed and password_required and not public_files:
         print(colours.dim("  Network access is protected by the access password."))
+    if exposed and password_required and public_files:
+        print(
+            colours.yellow(
+                "  Direct file links under /raw are open to anyone who knows the URL."
+            )
+        )
     if exposed and allow_modify and not password_required:
         print(
             colours.red(
@@ -166,6 +176,12 @@ def build_parser() -> argparse.ArgumentParser:
         "securely (the browser session expires when it is closed)",
     )
     parser.add_argument(
+        "--public-files", action="store_true",
+        help="relaxed auth: keep /raw/<root>/<file> links open without a password "
+        "even when --password is set, so third-party tools can fetch files by "
+        "direct URL; the API and directory browsing stay protected",
+    )
+    parser.add_argument(
         "--ignore", action="append", default=[], metavar="PATTERN",
         help="hide files and directories matching this glob pattern from the "
         "tree, listings and search; repeat the flag or separate patterns with "
@@ -216,6 +232,7 @@ def main(argv: Optional[List[str]] = None) -> None:
         allow_edit=allow_edit,
         allow_upload=allow_upload,
         password=password,
+        public_files=args.public_files,
         expose_absolute_paths=args.absolute,
         ignore=ignore,
     )
@@ -226,6 +243,7 @@ def main(argv: Optional[List[str]] = None) -> None:
         args.port,
         args.edit,
         password_required=bool(password),
+        public_files=args.public_files,
         expose_absolute_paths=args.absolute,
         ignore=ignore,
     )

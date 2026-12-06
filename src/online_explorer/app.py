@@ -64,6 +64,32 @@ def _raw_version_matches(raw: Optional[str], mtime: float) -> bool:
         return False
 
 
+def _open_raw_file(request: Request) -> bool:
+    """True when the request is a direct link to an existing file under /raw.
+
+    Only used by the relaxed ``--public-files`` mode: such links stay open
+    without a session so third-party tools can fetch shared files, while
+    directories, unknown roots and hidden paths keep requiring the password.
+    """
+    if request.method not in ("GET", "HEAD"):
+        return False
+    path = request.url.path
+    if not path.startswith("/raw/"):
+        return False
+    root, _, rel = path[len("/raw/"):].partition("/")
+    mount = request.app.state.mounts.get(root)
+    if mount is None:
+        return False
+    try:
+        target = mount.resolve(rel)
+    except ValueError:
+        return False
+    if not target.is_file():
+        return False
+    # Hidden paths must not leak, even by a successful 401/404 difference.
+    return not is_ignored(request.app.state.settings.ignore, mount.relative(target))
+
+
 def _static_version() -> str:
     """Fingerprint of the bundled static assets (changes on upgrade)."""
     digest = hashlib.md5(usedforsecurity=False)
@@ -83,6 +109,7 @@ class Settings:
     allow_edit: bool = False
     allow_upload: bool = False
     password_required: bool = False
+    public_files: bool = False
     expose_absolute_paths: bool = False
     ignore: Tuple[str, ...] = ()
 
@@ -94,6 +121,7 @@ def create_app(
     allow_upload: bool = False,
     password: Optional[str] = None,
     session_ttl: float = DEFAULT_SESSION_TTL,
+    public_files: bool = False,
     expose_absolute_paths: bool = False,
     ignore: Sequence[str] = (),
 ) -> FastAPI:
@@ -129,6 +157,7 @@ def create_app(
         allow_edit=allow_edit,
         allow_upload=allow_upload,
         password_required=bool(password),
+        public_files=public_files,
         expose_absolute_paths=expose_absolute_paths,
         ignore=tuple(ignore),
     )
@@ -146,6 +175,8 @@ def create_app(
             and path != "/api/session"
             and (path.startswith("/api/") or path.startswith("/raw/"))
         ):
+            if request.app.state.settings.public_files and _open_raw_file(request):
+                return await call_next(request)
             if not sessions.valid(request.cookies.get(COOKIE_NAME)):
                 return JSONResponse(
                     {"detail": "Password required", "code": "auth_required"},
