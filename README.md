@@ -172,6 +172,24 @@ So a normal refresh only pulls what changed, and everything else comes from the 
 - The password is compared in plaintext and kept in memory, unencrypted: it only keeps casual visitors out and is no substitute for HTTPS or a real authentication system. Failed logins add a fixed delay to slow guessing.
 - HTML files preview inside a `sandbox` iframe; opening `/raw/...` directly behaves like `python -m http.server`.
 
+## Agent integration (MCP)
+
+Online Explorer is, at heart, a JSON API over your directories, so an AI agent can drive it directly instead of shelling out. [`llms.txt`](llms.txt) is a machine-readable capability declaration (the full HTTP API plus the MCP tools) meant to be handed to an LLM.
+
+An MCP server wraps the same API as tools over stdio. Install the optional extra, then either point it at a running server or let it start a private, local-only one in-process:
+
+```bash
+pip install 'online-explorer[mcp]'
+
+# Remote: talk to an already-running explorer (can be on another host)
+online-explorer-mcp --url http://127.0.0.1:8000 [--password SECRET]
+
+# Embedded: start a private explorer in this process (one command, no separate server)
+online-explorer-mcp --mount ./docs --mount ./assets --edit
+```
+
+It exposes 13 tools: `get_capabilities`, `list_roots`, `list_directory`, `stat_path`, `read_text`, `read_text_chunk`, `search`, `get_file_url`, and (when the server runs with `--edit`) `save_text`, `write_file`, `make_directory`, `rename`, `delete`. Every tool takes a `root` name and a mount-relative `path`; the same path-safety, `--ignore` and password rules apply. See [`llms.txt`](llms.txt) for arguments, responses and an example host configuration.
+
 ## Development
 
 The project uses [uv](https://docs.astral.sh/uv/) for dependency management:
@@ -194,6 +212,7 @@ src/online_explorer/
 ├── api.py          # JSON API (session / list / stat / text / save / mkdir / rename / delete / upload / search)
 ├── auth.py         # password session tokens (in-memory, expiry and revocation)
 ├── fs.py           # mounts, path safety, ignore patterns, file classification, image sizes, text encodings
+├── mcp_server.py   # MCP server wrapping the JSON API as agent tools (optional `mcp` extra)
 └── static/         # frontend (plain HTML/CSS/JS, no build step)
 tests/              # pytest tests
 ```

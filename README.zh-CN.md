@@ -174,6 +174,24 @@ python -m online_explorer .
 - 口令以明文比较、内存存储，不做加密：它只用于阻止随意的访问者，不应替代 HTTPS 与真正的身份认证系统。登录失败会附加固定延迟以减缓猜测。
 - HTML 文件在预览时运行在 `sandbox` iframe 中；直接打开 `/raw/...` 地址则与 `python -m http.server` 行为一致。
 
+## Agent 接入（MCP）
+
+Online Explorer 本质上是一套面向目录的 JSON API，因此 AI agent 可以直接调用它，而不必走命令行。仓库根目录的 [`llms.txt`](llms.txt) 是一份机器可读的能力声明（完整的 HTTP API 与 MCP 工具清单），可直接投喂给大模型。
+
+MCP 服务把同一套 API 封装成 stdio 上的工具。先安装可选依赖组，然后既可以连接已在运行的服务，也可以让它在本进程内起一个仅本机可访问的私有实例：
+
+```bash
+pip install 'online-explorer[mcp]'
+
+# 远程：连接已在运行的 explorer（可在其他主机上）
+online-explorer-mcp --url http://127.0.0.1:8000 [--password 口令]
+
+# 内嵌：在本进程内启动私有实例（一条命令，无需另起服务）
+online-explorer-mcp --mount ./docs --mount ./assets --edit
+```
+
+共提供 13 个工具：`get_capabilities`、`list_roots`、`list_directory`、`stat_path`、`read_text`、`read_text_chunk`、`search`、`get_file_url`，以及（在服务以 `--edit` 启动时的）`save_text`、`write_file`、`make_directory`、`rename`、`delete`。每个工具都接收 `root` 名称与相对挂载点的路径 `path`，并沿用相同的路径安全、`--ignore` 与口令规则。参数、返回值与宿主配置示例见 [`llms.txt`](llms.txt)。
+
 ## 开发
 
 项目使用 [uv](https://docs.astral.sh/uv/) 管理依赖：
@@ -196,6 +214,7 @@ src/online_explorer/
 ├── api.py          # JSON API（会话 / 列表 / 属性 / 文本 / 保存 / 新建文件夹 / 重命名 / 删除 / 上传 / 搜索）
 ├── auth.py         # 口令会话令牌（内存存储、过期与吊销）
 ├── fs.py           # 目录挂载、路径安全、忽略规则、文件分类、图片尺寸、文本编码
+├── mcp_server.py   # 将 JSON API 封装为 agent 工具的 MCP 服务（可选依赖组 `mcp`）
 └── static/         # 前端（原生 HTML/CSS/JS，无构建步骤）
 tests/              # pytest 测试
 ```

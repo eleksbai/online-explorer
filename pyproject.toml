@@ -37,9 +37,16 @@ dependencies = [
     "python-multipart>=0.0.9",
 ]
 
+[project.optional-dependencies]
+# Extra for the MCP server (`online-explorer-mcp`). Kept optional so the core
+# file-browser install stays light; the server also works with mcp v1 or v2.
+mcp = ["mcp>=1.2"]
+
 [project.scripts]
 online-explorer = "online_explorer.cli:main"
 oe = "online_explorer.cli:main"
+online-explorer-mcp = "online_explorer.mcp_server:main"
+oe-mcp = "online_explorer.mcp_server:main"
 
 [project.urls]
 Homepage = "https://github.com/eleksbai/online-explorer"

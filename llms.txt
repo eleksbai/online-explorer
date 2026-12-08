@@ -1,0 +1,151 @@
+# Online Explorer
+
+> Browse, preview and edit local files in the browser — a batteries-included replacement for `python -m http.server`. It ships a stable JSON API, direct file links, and an MCP server, so both humans and AI agents can drive the same filesystem safely.
+
+Online Explorer turns one or more directories ("mounts" / "roots") into a web file manager. Every path an agent sees is **mount-relative** (`<root>/<path>`), never an on-disk location, and every path is confined to its mount. It is **read-only by default**; editing, creating, renaming, deleting and uploading are opt-in with `--edit`. An optional `--password` gates the whole API behind a session cookie.
+
+- **Package**: `online-explorer` on PyPI · **Python**: 3.9+ · **License**: Apache-2.0
+- **Runtime deps**: `fastapi`, `uvicorn[standard]`, `python-multipart` (the JSON API needs nothing else)
+- **Optional extra**: `online-explorer[mcp]` adds the `mcp` package for the MCP server
+- **Commands**: `online-explorer` / `oe` (the web server), `online-explorer-mcp` / `oe-mcp` (the MCP server)
+
+## When to use this
+
+- Serve a directory tree over HTTP with rich previews (images, video, audio, PDF, Markdown, HTML, CSV, JSON, code) and URLs that map 1:1 to file paths.
+- Give an agent a **safe, sandboxed filesystem API** (path-traversal guarded, `--ignore` filtering, optional password) instead of raw shell access.
+- Let an agent create/edit/rename/delete/upload files, but only when you deliberately start the server with `--edit`.
+
+## Capability declaration
+
+**Read (always available):** list roots; list a directory; stat a path (size, mime, mode, timestamps, image dimensions, text line/char counts); read text files up to 2 MB; stream larger text in line-aligned chunks; search file/folder names; build shareable browser (`/r/...`) and direct-file (`/raw/...`) URLs.
+
+**Write (only when the server runs with `--edit`; otherwise the API returns `403`):** overwrite an existing text file (with optimistic-concurrency `if_mtime` → `409` on conflict); create files and nested folders via upload; create a folder; rename in place; delete a file or a folder recursively.
+
+**Security model (important for agents):**
+
+- Paths are resolved and confined to their mount. `..`, absolute paths, Windows drive letters, NTFS data streams, and symlinks/junctions pointing outside are rejected (`400`) or hidden.
+- Absolute on-disk paths are hidden by default; responses use relative `<root>/<path>`. The server exposes them only when started with `--absolute`.
+- `--ignore` globs hide matching paths everywhere — list, stat, search, read and write all return `404`/`403`, so hidden files never leak through status-code differences.
+- With `--password`, every `/api/*` and `/raw/*` request needs a session cookie (obtain one via `POST /api/session`). `--public-files` leaves direct `/raw/<root>/<file>` links open for third-party fetchers while the API stays protected.
+- HTML previews run in a sandboxed iframe; the password is a casual-visitor guard, not a substitute for HTTPS.
+
+## Running the server
+
+```bash
+online-explorer                              # share CWD on 0.0.0.0:8000 (LAN-reachable)
+online-explorer -H 127.0.0.1                 # local-only
+online-explorer ./docs ./assets ~/notes      # multiple roots; the first is the default
+online-explorer . --edit                     # enable write operations
+online-explorer . --ignore node_modules --ignore '*.log'
+online-explorer . --password                 # prompt securely; gates the whole API
+online-explorer . --password --public-files  # keep /raw links open for tools
+python -m online_explorer .                  # module form
+```
+
+| Option | Meaning |
+| --- | --- |
+| `DIR ...` | Directories to share (default: CWD); the first is the default root |
+| `-p, --port` | Port (default `8000`) |
+| `-H, --host` | Bind interface (default `0.0.0.0`; use `127.0.0.1` for local-only) |
+| `-E, --edit` | Enable editing, folder creation, upload, rename and delete |
+| `--ignore PATTERN` | Hide matching paths (repeatable / comma-separated globs) |
+| `-P, --password [PW]` | Require a password; omit the value to be prompted |
+| `--public-files` | With `--password`, leave `/raw` file links open |
+| `--absolute` | Expose absolute on-disk paths (default: relative only) |
+
+## HTTP JSON API
+
+Base URLs: web UI at `/`, `/r/<root>`, `/r/<root>/<path>`; direct file bytes at `/raw/<root>/<path>` (add `?download=true` for an attachment, `?v=<mtime>` for immutable caching). All `/api/*` responses are JSON; all of them (and `/raw/*`) require the session cookie once `--password` is set. The `kind` field is one of: `dir, image, video, audio, pdf, markdown, html, csv, json, office, archive, font, code, text, binary`.
+
+Session (always public):
+
+- `GET /api/session` → `{ "required": bool, "authenticated": bool }`
+- `POST /api/session` body `{ "password": str }` → sets the `oe_session` cookie (`401 bad_password` on failure)
+- `DELETE /api/session` → revokes the current cookie
+
+Read:
+
+- `GET /api/capabilities` → `{ version, edit, upload, max_preview_size, auth }`
+- `GET /api/roots` → `{ "roots": [{ "name", ("path") }] }` (`path` only with `--absolute`)
+- `GET /api/list?root=<r>&path=<p>` → `{ root, path, parent, items:[{ name, path, type, kind, size, mtime }] }` (`path=""` lists the root)
+- `GET /api/stat?root=<r>&path=<p>` → `{ name, path, type, kind, ext, mime, size, mtime, ctime, birthtime, mode, readonly, image, text, ("abs_path") }`
+- `GET /api/text?root=<r>&path=<p>` → `{ content, encoding, bom, truncated, size, mtime, lines, chars, limit }`; capped at 2 MB; `415` if binary
+- `GET /api/text/chunk?root=<r>&path=<p>&offset=<n>&lines=<n>&v=<mtime>&size=<n>&encoding=<e>` → `{ chunked, content, encoding, bom, size, mtime, offset, next_offset, lines, eof, partial_line }`; feed `next_offset` back until `eof`; `v`/`size` trigger `409` if the file changed; `lines` ≤ 5000
+- `GET /api/search?root=<r>&q=<substr>&limit=<n>` → `{ items:[…], truncated }`; case-insensitive name match, `limit` clamped 1–1000, skips `.git`/`node_modules`/etc., depth ≤ 12
+
+Write (require `--edit`, else `403`):
+
+- `PUT /api/text?root=<r>&path=<p>` body `{ content, encoding="utf-8", bom=false, if_mtime=null }` → `{ ok, size, mtime, encoding, bom }`; overwrites an **existing** file; `409` if `if_mtime` no longer matches
+- `POST /api/upload?root=<r>&path=<folder>` multipart field `files` (repeatable; filename may contain `/` to create nested paths) → `{ ok, files:[{ path, size }] }`; **creates or overwrites** files, making parent folders as needed
+- `POST /api/upload/check?root=<r>&path=<folder>` body `{ paths:[…] }` → `{ conflicts:[…] }` (which targets already exist)
+- `POST /api/mkdir?root=<r>` body `{ path, name }` → `{ ok, path, name, type }`
+- `POST /api/rename?root=<r>` body `{ path, name }` → `{ ok, path, name }`; `409` if the new name exists
+- `POST /api/delete?root=<r>` body `{ path }` → `{ ok, path, parent, name, type }`; folders delete recursively; the mount root cannot be deleted
+
+Status codes: `400` invalid path/name or not-a-directory · `401` `auth_required`/`bad_password` · `403` capability disabled, `--ignore`d, or OS permission · `404` unknown root or not found · `409` name/mtime conflict · `415` binary read as text · `416` chunk offset past EOF · `500` OS error.
+
+## MCP server (`online-explorer-mcp`)
+
+An MCP server that wraps the JSON API above as tools, so any MCP-capable agent can call it directly over stdio. Install the extra first:
+
+```bash
+pip install 'online-explorer[mcp]'      # or: uv tool install 'online-explorer[mcp]'
+```
+
+Two ways to reach an explorer:
+
+```bash
+# Remote — talk to an already-running server (can be on another host)
+online-explorer-mcp --url http://127.0.0.1:8000
+online-explorer-mcp --url https://host:port --password SECRET
+
+# Embedded — start a private, local-only explorer in-process (one command, no separate server)
+online-explorer-mcp --mount ./docs --mount ./assets --edit
+online-explorer-mcp                       # embeds the current directory, read-only
+```
+
+Configuration: `--url`/`OE_URL`, `--password`/`OE_PASSWORD`, `--timeout`/`OE_TIMEOUT`. Embedded mode also takes `--edit`, `--ignore`, `--absolute`, `--host` (default `127.0.0.1`), `--port` (default: an available port). The server works with `mcp` v1 (`FastMCP`) or v2 (`MCPServer`). Logs go to stderr; only JSON-RPC goes to stdout.
+
+Example host configuration (`mcpServers`):
+
+```json
+{
+  "mcpServers": {
+    "online-explorer": {
+      "command": "online-explorer-mcp",
+      "args": ["--mount", "/path/to/share", "--edit"]
+    }
+  }
+}
+```
+
+### Tools
+
+Every tool takes `root` (a name from `list_roots`) and a mount-relative `path` (posix-style, no leading slash). Read tools always work; **write tools require `--edit`** and return a `403` error otherwise. Results are returned as pretty-printed JSON text; failures come back as `isError` with a readable message.
+
+Read-only:
+
+- `get_capabilities()` — server version and which capabilities are enabled
+- `list_roots()` — the mounted root names to use as `root`
+- `list_directory(root, path="")` — directory entries
+- `stat_path(root, path)` — metadata, image dimensions, text stats
+- `read_text(root, path)` — read a text file (≤ 2 MB)
+- `read_text_chunk(root, path, offset=0, lines=2000, encoding?, v?, size?)` — stream a large text file slice by slice
+- `search(root, q, limit=200)` — find files/folders by name
+- `get_file_url(root, path, download=false)` — shareable browser and raw URLs (computed locally)
+
+Write (require `--edit`):
+
+- `save_text(root, path, content, encoding="utf-8", bom=false, if_mtime?)` — overwrite an existing text file
+- `write_file(root, path, content? | base64?)` — create/overwrite a file (and parent folders); text via `content` or bytes via `base64`
+- `make_directory(root, path, name)` — create a folder inside `path`
+- `rename(root, path, name)` — rename in place
+- `delete(root, path)` — delete a file, or a folder recursively
+
+Typical agent flow: `get_capabilities` → `list_roots` → `list_directory`/`search` → `stat_path`/`read_text`; use `read_text_chunk` for files over 2 MB and `get_file_url` to hand back a clickable link.
+
+## Links
+
+- [README (English)](README.md) · [README (简体中文)](README.zh-CN.md)
+- [HTTP API source](src/online_explorer/api.py) · [app factory & routes](src/online_explorer/app.py) · [filesystem safety](src/online_explorer/fs.py) · [MCP server](src/online_explorer/mcp_server.py)
+- [Repository](https://github.com/eleksbai/online-explorer) · [Issues](https://github.com/eleksbai/online-explorer/issues) · [PyPI](https://pypi.org/project/online-explorer/)
