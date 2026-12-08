@@ -567,6 +567,68 @@ def test_rename_rejects_conflicts_and_bad_names(root: Path) -> None:
         assert res.status_code == 400, bad
 
 
+def test_mkdir_disabled_by_default(client: TestClient) -> None:
+    res = client.post(
+        "/api/mkdir", params={"root": "docs"}, json={"path": "", "name": "new"}
+    )
+    assert res.status_code == 403
+    assert not (client.app.state.mounts["docs"].path / "new").exists()
+
+
+def test_mkdir_creates_folders(root: Path) -> None:
+    client = TestClient(create_app(build_mounts([root]), allow_edit=True))
+    res = client.post(
+        "/api/mkdir", params={"root": "docs"}, json={"path": "", "name": "new folder"}
+    )
+    assert res.status_code == 200
+    assert res.json() == {
+        "ok": True,
+        "path": "new folder",
+        "name": "new folder",
+        "type": "dir",
+    }
+    assert (root / "new folder").is_dir()
+
+    nested = client.post(
+        "/api/mkdir", params={"root": "docs"}, json={"path": "sub", "name": "deep"}
+    )
+    assert nested.status_code == 200
+    assert nested.json()["path"] == "sub/deep"
+    assert (root / "sub" / "deep").is_dir()
+
+
+def test_mkdir_rejects_conflicts_bad_names_and_ignored(root: Path) -> None:
+    client = TestClient(
+        create_app(build_mounts([root]), allow_edit=True, ignore=["build"])
+    )
+    conflict = client.post(
+        "/api/mkdir", params={"root": "docs"}, json={"path": "", "name": "sub"}
+    )
+    assert conflict.status_code == 409
+
+    for bad in ("", "..", "a/b", "a\\b", "a:b", " padded"):
+        res = client.post(
+            "/api/mkdir", params={"root": "docs"}, json={"path": "", "name": bad}
+        )
+        assert res.status_code == 400, bad
+
+    ignored = client.post(
+        "/api/mkdir", params={"root": "docs"}, json={"path": "", "name": "build"}
+    )
+    assert ignored.status_code == 403
+    assert not (root / "build").exists()
+
+    missing = client.post(
+        "/api/mkdir", params={"root": "docs"}, json={"path": "ghost", "name": "x"}
+    )
+    assert missing.status_code == 404
+
+    file_parent = client.post(
+        "/api/mkdir", params={"root": "docs"}, json={"path": "hello.txt", "name": "x"}
+    )
+    assert file_parent.status_code == 400
+
+
 def test_ignore_hides_files_and_directories(root: Path) -> None:
     (root / "node_modules").mkdir()
     (root / "node_modules" / "dep.js").write_text("x\n", encoding="utf-8")

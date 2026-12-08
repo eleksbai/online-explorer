@@ -167,6 +167,18 @@ def _safe_upload_name(name: str) -> str:
     return "/".join(parts)
 
 
+def _checked_name(name: str) -> str:
+    """Validate a single entry name used by ``rename`` and ``mkdir``."""
+    if (
+        not name
+        or name != name.strip()
+        or name in (".", "..")
+        or any(char in name for char in ("/", "\\", ":", "\x00"))
+    ):
+        raise HTTPException(status_code=400, detail=f"Invalid name: {name!r}")
+    return name
+
+
 # ---------------------------------------------------------------------------
 # Models
 # ---------------------------------------------------------------------------
@@ -185,6 +197,11 @@ class LoginPayload(BaseModel):
 
 class UploadCheckPayload(BaseModel):
     paths: List[str] = []
+
+
+class MkdirPayload(BaseModel):
+    path: str = ""
+    name: str
 
 
 class RenamePayload(BaseModel):
@@ -670,6 +687,38 @@ def write_text(request: Request, payload: SavePayload, root: str, path: str):
     }
 
 
+@router.post("/api/mkdir")
+def make_directory(request: Request, payload: MkdirPayload, root: str):
+    """Create a folder inside an existing directory."""
+    settings = _settings(request)
+    if not settings.allow_edit:
+        raise HTTPException(
+            status_code=403,
+            detail="Creating folders is disabled. Restart with --edit to enable it.",
+        )
+    mount = _mount(request, root)
+    parent = _existing(request, mount, payload.path)
+    if not parent.is_dir():
+        raise HTTPException(status_code=400, detail="Parent is not a directory")
+    name = _checked_name(payload.name)
+    parent_rel = mount.relative(parent) if parent != mount.path else ""
+    target_rel = f"{parent_rel}/{name}" if parent_rel else name
+    if is_ignored(settings.ignore, target_rel):
+        raise HTTPException(
+            status_code=403, detail=f"Name is excluded by --ignore: {target_rel}"
+        )
+    target = parent / name
+    if target.exists():
+        raise HTTPException(status_code=409, detail=f"Already exists: {target_rel}")
+    try:
+        target.mkdir()
+    except OSError as exc:
+        raise HTTPException(
+            status_code=500, detail=_os_detail(request, exc, "Cannot create folder")
+        ) from exc
+    return {"ok": True, "path": target_rel, "name": name, "type": "dir"}
+
+
 @router.post("/api/rename")
 def rename_path(request: Request, payload: RenamePayload, root: str):
     """Rename a file or folder in place (same parent directory)."""
@@ -683,14 +732,7 @@ def rename_path(request: Request, payload: RenamePayload, root: str):
     source = _existing(request, mount, payload.path)
     if source == mount.path:
         raise HTTPException(status_code=400, detail="The shared root cannot be renamed")
-    name = payload.name
-    if (
-        not name
-        or name != name.strip()
-        or name in (".", "..")
-        or any(char in name for char in ("/", "\\", ":", "\x00"))
-    ):
-        raise HTTPException(status_code=400, detail=f"Invalid name: {name!r}")
+    name = _checked_name(payload.name)
     parent_rel = mount.relative(source.parent) if source.parent != mount.path else ""
     target_rel = f"{parent_rel}/{name}" if parent_rel else name
     if is_ignored(settings.ignore, target_rel):

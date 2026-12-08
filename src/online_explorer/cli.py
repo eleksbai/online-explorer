@@ -111,7 +111,10 @@ def print_banner(
     else:
         print(f"  {colours.green('Auth')}    {colours.dim('disabled')}")
     if not allow_modify:
-        print(colours.dim("  Tip: pass -E/--edit to enable editing, uploading and deleting."))
+        print(colours.dim(
+            "  Tip: pass -E/--edit to enable editing, creating folders, uploading "
+            "and deleting."
+        ))
     exposed = host not in ("127.0.0.1", "localhost", "::1")
     if exposed and password_required and not public_files:
         print(colours.dim("  Network access is protected by the access password."))
@@ -166,8 +169,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "-E", "--edit", action="store_true",
-        help="allow editing, uploading, renaming and deleting files from the "
-        "browser (default: off)",
+        help="allow editing, creating folders, uploading, renaming and deleting "
+        "files from the browser (default: off)",
     )
     parser.add_argument(
         "-P", "--password", nargs="?", const=_PASSWORD_PROMPT, default=None,

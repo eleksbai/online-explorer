@@ -870,6 +870,7 @@
       parts.push(`<button class="tool-btn ${extra}" data-action="${action}" title="${label}">${icon(name)}<span class="label">${label}</span></button>`);
     };
     if (stat && stat.type === 'dir' && state.capabilities.upload) add('upload', '上传', 'upload');
+    if (stat && stat.type === 'dir' && state.capabilities.edit && !state.editing) add('folderPlus', '新建文件夹', 'new-folder');
     if (stat && stat.type === 'file') {
       add('download', '下载', 'download');
       add('copy', '复制', 'copy-content');
@@ -931,6 +932,8 @@
       renderCurrent();
     } else if (action === 'upload') {
       $('#file-input').click();
+    } else if (action === 'new-folder') {
+      createFolder();
     }
   }
 
@@ -1040,7 +1043,7 @@
       `<span>${esc(state.path || state.root)}</span></div>` +
       (data.items.length
         ? `<div class="dir-list">${rows}</div>`
-        : `<div class="empty-state">${icon('folder')}<strong>这个目录是空的</strong><p>${state.capabilities.upload ? '把文件拖到这里，或点击右上角的「上传」按钮。' : '启动时加上 --edit 就可以在这里上传文件。'}</p></div>`) +
+        : `<div class="empty-state">${icon('folder')}<strong>这个目录是空的</strong><p>${state.capabilities.upload ? '把文件拖到这里，或点击右上角的「新建文件夹」「上传」按钮。' : '启动时加上 --edit 就可以在这里上传文件或新建文件夹。'}</p></div>`) +
       '</div>';
 
     viewport.querySelectorAll('.file-row').forEach((row) => {
@@ -2241,7 +2244,7 @@
     }
   }
 
-  // ---------------------------------------------------------- rename / delete
+  // ---------------------------------------------------------- create / rename / delete
 
   let dialogCancel = null;
 
@@ -2285,6 +2288,7 @@
         dialogCancel = null;
         form.removeEventListener('submit', onSubmit);
         $('#dialog-cancel').removeEventListener('click', onCancel);
+        input.removeEventListener('input', onInput);
         mask.removeEventListener('click', onMask);
         mask.hidden = true;
         resolve(result);
@@ -2306,10 +2310,16 @@
         finish(next);
       };
       const onCancel = () => finish(null);
+      const onInput = () => {
+        // Clear the validation message as soon as the name changes.
+        error.hidden = true;
+        error.textContent = '';
+      };
       const onMask = (event) => { if (event.target === mask) finish(null); };
       dialogCancel = onCancel;
       form.addEventListener('submit', onSubmit);
       $('#dialog-cancel').addEventListener('click', onCancel);
+      input.addEventListener('input', onInput);
       mask.addEventListener('click', onMask);
     });
   }
@@ -2332,6 +2342,41 @@
 
   function canDelete(stat) {
     return Boolean(state.capabilities.edit && stat && stat.path && !state.editing);
+  }
+
+  function createFolder() {
+    if (!state.capabilities.edit) {
+      toast('新建文件夹功能未开启，请使用 --edit 启动', 'error');
+      return;
+    }
+    if (state.editing) {
+      toast('请先退出编辑再新建文件夹', 'info');
+      return;
+    }
+    promptDialog({
+      title: '新建文件夹',
+      hint: state.path || state.root,
+      value: '新建文件夹',
+      okLabel: '创建',
+      validate: validateEntryName,
+    }).then((name) => {
+      if (name == null) return;
+      applyCreateFolder(name);
+    });
+  }
+
+  async function applyCreateFolder(name) {
+    try {
+      await api(`/api/mkdir?root=${encodeURIComponent(state.root)}`, {
+        method: 'POST',
+        body: JSON.stringify({ path: state.path, name }),
+      });
+      invalidateDir(state.path);
+      toast(`已创建文件夹 ${name}`, 'success');
+      await renderCurrent();
+    } catch (err) {
+      toast(`新建文件夹失败：${err.message}`, 'error', 5000);
+    }
   }
 
   function renameEntry(stat) {

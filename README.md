@@ -25,6 +25,7 @@ Read-only by default, listening on `0.0.0.0:8000` (same as `python -m http.serve
 - **Chunked previews for large files**: code/plain text over 2 MB loads the first 2000 lines, then keeps loading as you scroll with continuous line numbers; if the file changes meanwhile you are asked to reload instead of mixing old and new content.
 - **File properties**: click ⓘ for size, MIME type, permissions and timestamps; images add dimensions, format and aspect ratio; text adds encoding, line and character counts.
 - **Online editing (off by default)**: code/text previews and the editor show line numbers by default (click the gutter to hide them); the edit button toggles the editor and asks to save unsaved changes; `Ctrl+S` saves; external modifications are detected with a 409 conflict.
+- **New folder (off by default)**: click "New folder" in a directory's toolbar and enter a name to create it in the current directory; enabled by `--edit`, with the same name checks as renaming and a 409 conflict for existing names.
 - **Rename (off by default)**: rename files and folders from the toolbar, a listing row or the properties drawer; enabled by `--edit`, and existing names are rejected with a 409 conflict.
 - **Delete (off by default)**: remove files and folders (folders go with everything inside them) from the toolbar, a listing row or the properties drawer; enabled by `--edit`, and the UI asks for confirmation first.
 - **Uploads (off by default)**: button and drag-and-drop uploads, including whole folders (directory structure preserved); overwriting existing files asks for confirmation.
@@ -65,7 +66,7 @@ online-explorer -p 8080
 # Mount several directories: the first one opens by default
 online-explorer ./docs ./assets ~/notes
 
-# Enable editing, uploading and deleting
+# Enable editing, folder creation, uploading and deleting
 online-explorer . --edit
 
 # Hide noise from the tree, listings and search (repeatable / comma-separated globs)
@@ -106,7 +107,7 @@ The banner lists the address of every root:
 | `DIR ...` | Directories to share, one or more; defaults to the current directory; the first one is the default root |
 | `-p, --port PORT` | Port to listen on, default `8000` |
 | `-H, --host HOST` | Interface to bind, default `0.0.0.0` (all interfaces, like `python -m http.server`); use `127.0.0.1` for local-only access |
-| `-E, --edit` | Allow editing text files and uploading, renaming and deleting files in the browser (off by default) |
+| `-E, --edit` | Allow editing text files and creating folders, uploading, renaming and deleting files in the browser (off by default) |
 | `--ignore PATTERN` | Hide matching files and directories from the tree, listings and search; repeat the flag or separate patterns with commas (globs such as `node_modules` or `*.log`) |
 | `-P, --password [PASSWORD]` | Require an access password; omitting the value prompts securely (recommended, so the password stays out of shell history) |
 | `--public-files` | Relaxed auth: keep `/raw/<root>/<file>` links open without a password even when one is set, so third-party tools can fetch files by direct URL; directory browsing and the API stay protected |
@@ -133,7 +134,7 @@ The banner lists the address of every root:
 ## Interface
 
 - **Left**: root switcher, file tree, live filter and global search; the sidebar is resizable and becomes a collapsible drawer on narrow screens.
-- **Right**: directory listing / file preview / editor, with breadcrumbs and toolbar actions (upload, download, copy content, edit, rename, delete, properties, copy link, refresh).
+- **Right**: directory listing / file preview / editor, with breadcrumbs and toolbar actions (new folder, upload, download, copy content, edit, rename, delete, properties, copy link, refresh).
 - **File properties**: the toolbar ⓘ opens a drawer on the right; images include a thumbnail and dimensions; absolute paths are hidden unless the server is started with `--absolute`.
 - **Page title**: the browser tab shows the current relative path (e.g. `src/online_explorer/static`), or `Online Explorer` at a root.
 
@@ -190,7 +191,7 @@ Layout:
 src/online_explorer/
 ├── cli.py          # CLI entry point and startup banner
 ├── app.py          # FastAPI app factory, SPA routes, raw file responses, session middleware
-├── api.py          # JSON API (session / list / stat / text / save / rename / delete / upload / search)
+├── api.py          # JSON API (session / list / stat / text / save / mkdir / rename / delete / upload / search)
 ├── auth.py         # password session tokens (in-memory, expiry and revocation)
 ├── fs.py           # mounts, path safety, ignore patterns, file classification, image sizes, text encodings
 └── static/         # frontend (plain HTML/CSS/JS, no build step)
