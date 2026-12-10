@@ -182,6 +182,16 @@
 
   // ---------------------------------------------------------- state
 
+  const DIR_VIEWS = ['list', 'grid'];
+  const TILE_MIN = 120;
+  const TILE_MAX = 260;
+  const TILE_DEFAULT = 160;
+  // The server owns one thumbnail size (480px long edge); 260 CSS px is the
+  // widest tile that stays sharp at 2x density, so the slider only ever
+  // *downscales* the same bytes.
+  const THUMB_CACHE_LIMIT = 600;
+  const NO_THUMB_EXTS = ['heic', 'heif', 'avif'];
+
   const state = {
     roots: [],
     root: null,
@@ -189,6 +199,9 @@
     capabilities: { edit: false, upload: false, version: '', max_preview_size: 0 },
     file: null,
     dir: null,
+    dirStat: null,
+    dirView: 'list',
+    tileSize: TILE_DEFAULT,
     editing: false,
     dirty: false,
     editor: null,
@@ -295,6 +308,7 @@
     state.dirty = false;
     state.file = null;
     state.dir = null;
+    state.dirStat = null;
     clearTreeCache();
     closeDrawer();
     clearSearch(true);
@@ -499,6 +513,128 @@
     return params.length ? `${base}?${params.join('&')}` : base;
   }
 
+  // ---------------------------------------------------------- thumbnails
+  //
+  // The server fixes the thumbnail size and quality; a request only names the
+  // variant and pins the file version. That makes every URL immutable, so the
+  // browser cache is the primary layer and this module adds one more in front of
+  // it: the <img> element itself, reused across re-renders and navigation.
+
+  const thumbCache = new Map();
+
+  function thumbVariant() {
+    const caps = state.capabilities.thumbs;
+    if (!caps) return null;
+    return caps.type || 'tile';
+  }
+
+  function thumbUrl(item) {
+    const params = new URLSearchParams({
+      root: state.root,
+      path: item.path,
+      type: thumbVariant() || 'tile',
+      v: Number(item.mtime).toFixed(3),
+    });
+    return `/api/thumb?${params.toString()}`;
+  }
+
+  function tileSource(item) {
+    const caps = state.capabilities.thumbs;
+    if (item.type === 'dir') return null;
+    // Browsers rasterize SVG on their own and /raw is already immutable.
+    if (item.kind === 'image' && extOf(item.name) === 'svg') return rawUrl(item.path, item.mtime);
+    if (!caps) return null;
+    // Still images need Pillow, first frames need ffmpeg; either can be missing,
+    // and the tile keeps its icon when it is.
+    if (item.kind === 'video') return caps.video ? thumbUrl(item) : null;
+    if (item.kind !== 'image' || !caps.enabled) return null;
+    return NO_THUMB_EXTS.indexOf(extOf(item.name)) < 0 ? thumbUrl(item) : null;
+  }
+
+  function syncThumb(el) {
+    const box = el.parentElement;
+    if (!box) return;
+    const failed = el.dataset.failed === '1';
+    box.classList.toggle('no-img', failed);
+    box.classList.toggle('has-img', !failed && el.complete && el.naturalWidth > 0);
+  }
+
+  function tileThumb(item) {
+    const src = tileSource(item);
+    if (!src) return null;
+    const key = `${state.root}|${item.path}|${item.mtime}`;
+    const cached = thumbCache.get(key);
+    if (cached) return cached;
+    const el = document.createElement('img');
+    el.loading = 'lazy';
+    el.decoding = 'async';
+    el.alt = '';
+    el.addEventListener('load', () => syncThumb(el));
+    el.addEventListener('error', () => {
+      // Remember the failure so a broken file does not get refetched on every
+      // repaint; a new version changes the key and tries again.
+      el.dataset.failed = '1';
+      syncThumb(el);
+    });
+    el.src = src;
+    thumbCache.set(key, el);
+    while (thumbCache.size > THUMB_CACHE_LIMIT) {
+      thumbCache.delete(thumbCache.keys().next().value);
+    }
+    return el;
+  }
+
+  function tileMinWidth() {
+    // Narrow screens keep some density even when a large tile was saved on a
+    // wide one; auto-fill does the actual column maths from this lower bound.
+    const cap = window.innerWidth < 620 ? 140 : window.innerWidth < 900 ? 200 : TILE_MAX;
+    return Math.max(TILE_MIN, Math.min(state.tileSize, cap));
+  }
+
+  function applyTileSize(persist) {
+    document.documentElement.style.setProperty('--tile-min', `${tileMinWidth()}px`);
+    const slider = $('#tile-size');
+    if (slider) slider.value = String(state.tileSize);
+    if (persist) storeValue('oe-tile-size', state.tileSize);
+  }
+
+  function applyDirView(view, options = {}) {
+    if (DIR_VIEWS.indexOf(view) < 0 || (state.dirView === view && options.force !== true)) return;
+    state.dirView = view;
+    storeValue('oe-dir-view', view);
+    // Re-paint from the listing that is already in memory: no new request.
+    if (state.dirStat) renderToolbar(state.dirStat);
+    if (state.dir) paintListing(state.dir);
+  }
+
+  function initDirView() {
+    const savedView = readStorage('oe-dir-view');
+    if (DIR_VIEWS.indexOf(savedView) >= 0) state.dirView = savedView;
+    const savedSize = Number.parseFloat(readStorage('oe-tile-size') || '');
+    if (Number.isFinite(savedSize)) {
+      state.tileSize = Math.max(TILE_MIN, Math.min(TILE_MAX, Math.round(savedSize)));
+    }
+    applyTileSize(false);
+    // Only the CSS variable depends on the viewport width, so a resize never
+    // rebuilds the grid (and never loses the scroll position).
+    window.addEventListener('resize', debounce(() => applyTileSize(false), 120));
+  }
+
+  function dirViewControls() {
+    const labels = { list: '列表', grid: '网格' };
+    const hints = { list: '列表视图', grid: '网格视图（图片显示缩略图）' };
+    const seg = DIR_VIEWS.map((view) => (
+      `<button type="button" data-view="${view}" class="${state.dirView === view ? 'active' : ''}" ` +
+      `title="${hints[view]}" aria-pressed="${state.dirView === view}">${labels[view]}</button>`
+    )).join('');
+    const density = state.dirView === 'grid'
+      ? '<span class="tool-sep"></span><span class="tile-size">' +
+        `<input type="range" id="tile-size" min="${TILE_MIN}" max="${TILE_MAX}" step="20" ` +
+        `value="${state.tileSize}" title="缩略图大小" aria-label="缩略图大小"></span>`
+      : '';
+    return `<span class="seg dir-view-seg">${seg}</span>${density}`;
+  }
+
   function updateHistory(root, path, replace) {
     const url = fileUrl(root, path);
     if (replace) history.replaceState({ root, path }, '', url);
@@ -523,6 +659,7 @@
     state.dirty = false;
     state.file = null;
     state.dir = null;
+    state.dirStat = null;
     state.jumpLine = Number(options.line) || 0;
     updateHistory(root, path, options.replace);
     syncRootTabs();
@@ -873,6 +1010,7 @@
     const add = (name, label, action, extra = '') => {
       parts.push(`<button class="tool-btn ${extra}" data-action="${action}" title="${label}">${icon(name)}<span class="label">${label}</span></button>`);
     };
+    if (stat && stat.type === 'dir') parts.push(dirViewControls());
     if (stat && stat.type === 'dir' && state.capabilities.upload) add('upload', '上传', 'upload');
     if (stat && stat.type === 'dir' && state.capabilities.edit && !state.editing) add('folderPlus', '新建文件夹', 'new-folder');
     if (stat && stat.type === 'file') {
@@ -895,6 +1033,16 @@
     actions.querySelectorAll('[data-action]').forEach((btn) => {
       btn.addEventListener('click', () => handleToolbarAction(btn.dataset.action, stat));
     });
+    actions.querySelectorAll('[data-view]').forEach((btn) => {
+      btn.addEventListener('click', () => applyDirView(btn.dataset.view));
+    });
+    const tileSlider = $('#tile-size');
+    if (tileSlider) {
+      tileSlider.addEventListener('input', () => {
+        state.tileSize = Number(tileSlider.value) || TILE_DEFAULT;
+        applyTileSize(true);
+      });
+    }
     scrollBreadcrumbs();
   }
 
@@ -1010,48 +1158,62 @@
     return bar;
   }
 
-  async function renderDirView(stat, token) {
-    const query = `?root=${encodeURIComponent(state.root)}&path=${encodeURIComponent(state.path)}`;
-    const data = await api(`/api/list${query}`);
-    if (token !== state.navToken) return;
-    state.dir = data;
-    // Keep the sidebar in sync with what the listing just fetched from disk.
-    treeState.dirs.set(keyOf(state.path, state.root), { status: 'ready', items: data.items });
-    renderTree();
-    setDocumentTitle(state.path);
-    renderBreadcrumbs('dir');
-    renderToolbar(stat);
-
-    const dirs = data.items.filter((item) => item.type === 'dir').length;
-    const files = data.items.length - dirs;
-    const viewport = $('#viewport');
-    const rows = data.items.map((item) => {
-      const acts = (item.type === 'file'
-        ? `<button class="icon-btn" data-act="download" title="下载">${icon('download')}</button>`
+  function dirActions(item) {
+    return (item.type === 'file'
+      ? `<button class="icon-btn" data-act="download" title="下载">${icon('download')}</button>`
+      : '') +
+      (state.capabilities.edit
+        ? `<button class="icon-btn" data-act="rename" title="重命名">${icon('rename')}</button>` +
+          `<button class="icon-btn danger" data-act="delete" title="删除">${icon('trash')}</button>`
         : '') +
-        (state.capabilities.edit
-          ? `<button class="icon-btn" data-act="rename" title="重命名">${icon('rename')}</button>` +
-            `<button class="icon-btn danger" data-act="delete" title="删除">${icon('trash')}</button>`
-          : '') +
-        `<button class="icon-btn" data-act="info" title="属性">${icon('info')}</button>`;
-      return `<div class="file-row" data-path="${esc(item.path)}" data-type="${item.type}">` +
+      `<button class="icon-btn" data-act="info" title="属性">${icon('info')}</button>`;
+  }
+
+  function dirEntryMarkup(item) {
+    const shared = `data-role="entry" tabindex="0" data-path="${esc(item.path)}" data-type="${item.type}"`;
+    if (state.dirView !== 'grid') {
+      return `<div class="file-row" ${shared}>` +
         `<div class="fr-name">${fileIcon(item)}<span class="fr-name-text">${esc(item.name)}</span></div>` +
         `<span class="fr-size">${item.type === 'dir' ? '—' : esc(fmtSize(item.size))}</span>` +
         `<span class="fr-time" title="${esc(fmtDate(item.mtime))}">${esc(fmtRelative(item.mtime))}</span>` +
-        `<span class="fr-actions">${acts}</span>` +
+        `<span class="fr-actions">${dirActions(item)}</span>` +
         '</div>';
-    }).join('');
-
-    viewport.innerHTML = `<div class="dir-view">` +
-      `<div class="dir-head"><span class="dir-title">${icon('folder-open')} ${dirs} 个文件夹 · ${files} 个文件</span>` +
-      `<span>${esc(state.path || state.root)}</span></div>` +
-      (data.items.length
-        ? `<div class="dir-list">${rows}</div>`
-        : `<div class="empty-state">${icon('folder')}<strong>这个目录是空的</strong><p>${state.capabilities.upload ? '把文件拖到这里，或点击右上角的「新建文件夹」「上传」按钮。' : '启动时加上 --edit 就可以在这里上传文件或新建文件夹。'}</p></div>`) +
+    }
+    // Images and videos get an empty slot that paintListing fills from the
+    // thumbnail cache; a video keeps a play glyph over its first frame.
+    const preview = item.kind === 'image' || item.kind === 'video';
+    const badge = item.kind === 'video' ? '<i class="ft-play" aria-hidden="true"></i>' : '';
+    const slot = preview
+      ? `<div class="ft-thumb${item.kind === 'video' ? ' is-video' : ''}" data-thumb="${esc(item.path)}">${fileIcon(item)}${badge}</div>`
+      : `<div class="ft-thumb no-img">${fileIcon(item)}</div>`;
+    return `<div class="file-tile" ${shared}>` +
+      slot +
+      `<div class="ft-name" title="${esc(item.name)}">${esc(item.name)}</div>` +
+      `<span class="ft-cap">${item.type === 'dir' ? '—' : esc(fmtSize(item.size))}</span>` +
+      `<span class="ft-actions">${dirActions(item)}</span>` +
       '</div>';
+  }
 
-    viewport.querySelectorAll('.file-row').forEach((row) => {
-      row.addEventListener('click', () => navigate(state.root, row.dataset.path));
+  function bindDirEntries(viewport, data) {
+    viewport.querySelectorAll('[data-thumb]').forEach((slot) => {
+      const item = data.items.find((entry) => entry.path === slot.dataset.thumb);
+      const el = item ? tileThumb(item) : null;
+      if (!el) {
+        slot.classList.add('no-img');
+        return;
+      }
+      slot.appendChild(el);
+      syncThumb(el);
+    });
+    viewport.querySelectorAll('[data-role="entry"]').forEach((row) => {
+      const open = () => navigate(state.root, row.dataset.path);
+      row.addEventListener('click', open);
+      row.addEventListener('keydown', (event) => {
+        if (event.key === 'Enter' || event.key === ' ') {
+          event.preventDefault();
+          open();
+        }
+      });
       row.querySelectorAll('[data-act]').forEach((btn) => {
         btn.addEventListener('click', (event) => {
           event.stopPropagation();
@@ -1069,6 +1231,37 @@
         });
       });
     });
+  }
+
+  function paintListing(data) {
+    const dirs = data.items.filter((item) => item.type === 'dir').length;
+    const files = data.items.length - dirs;
+    const grid = state.dirView === 'grid';
+    const viewport = $('#viewport');
+    applyTileSize(false);
+    viewport.innerHTML = `<div class="dir-view">` +
+      `<div class="dir-head"><span class="dir-title">${icon('folder-open')} ${dirs} 个文件夹 · ${files} 个文件</span>` +
+      `<span>${esc(state.path || state.root)}</span></div>` +
+      (data.items.length
+        ? `<div class="${grid ? 'dir-grid' : 'dir-list'}">${data.items.map(dirEntryMarkup).join('')}</div>`
+        : `<div class="empty-state">${icon('folder')}<strong>这个目录是空的</strong><p>${state.capabilities.upload ? '把文件拖到这里，或点击右上角的「新建文件夹」「上传」按钮。' : '启动时加上 --edit 就可以在这里上传文件或新建文件夹。'}</p></div>`) +
+      '</div>';
+    bindDirEntries(viewport, data);
+  }
+
+  async function renderDirView(stat, token) {
+    const query = `?root=${encodeURIComponent(state.root)}&path=${encodeURIComponent(state.path)}`;
+    const data = await api(`/api/list${query}`);
+    if (token !== state.navToken) return;
+    state.dir = data;
+    state.dirStat = stat;
+    // Keep the sidebar in sync with what the listing just fetched from disk.
+    treeState.dirs.set(keyOf(state.path, state.root), { status: 'ready', items: data.items });
+    renderTree();
+    setDocumentTitle(state.path);
+    renderBreadcrumbs('dir');
+    renderToolbar(stat);
+    paintListing(data);
 
     await ensureExpanded(state.root, state.path, true);
     if (token === state.navToken) {
@@ -3183,6 +3376,7 @@
     paintIcons();
     initTheme();
     initSidebar();
+    initDirView();
     initUpload();
     initSearch();
     initDragDrop();

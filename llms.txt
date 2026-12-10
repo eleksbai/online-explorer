@@ -5,7 +5,7 @@
 Online Explorer turns one or more directories ("mounts" / "roots") into a web file manager. Every path an agent sees is **mount-relative** (`<root>/<path>`), never an on-disk location, and every path is confined to its mount. It is **read-only by default**; editing, creating, renaming, deleting and uploading are opt-in with `--edit`. An optional `--password` gates the whole API behind a session cookie.
 
 - **Package**: `online-explorer` on PyPI · **Python**: 3.9+ · **License**: Apache-2.0
-- **Runtime deps**: `fastapi`, `uvicorn[standard]`, `python-multipart` (the JSON API needs nothing else)
+- **Runtime deps**: `fastapi`, `uvicorn[standard]`, `python-multipart`, `pillow` (Pillow is used only for grid thumbnails; image *dimensions* come from a built-in header parser). Video thumbnails additionally shell out to a **`ffmpeg` binary if the host has one** — it is not a Python dependency, is detected at startup, and is reported by `capabilities.thumbs.video`.
 - **Optional extra**: `online-explorer[mcp]` adds the `mcp` package for the MCP server
 - **Commands**: `online-explorer` / `oe` (the web server), `online-explorer-mcp` / `oe-mcp` (the MCP server)
 
@@ -17,7 +17,7 @@ Online Explorer turns one or more directories ("mounts" / "roots") into a web fi
 
 ## Capability declaration
 
-**Read (always available):** list roots; list a directory; stat a path (size, mime, mode, timestamps, image dimensions, text line/char counts); read text files up to 2 MB; stream larger text in line-aligned chunks; search file/folder names; full-text `grep` of file contents (regex or literal, recursive); build shareable browser (`/r/...`) and direct-file (`/raw/...`) URLs.
+**Read (always available):** list roots; list a directory; stat a path (size, mime, mode, timestamps, image dimensions, text line/char counts); get a server-generated thumbnail of an image or the first frame of a video (one fixed size and quality, in-memory only); read text files up to 2 MB; stream larger text in line-aligned chunks; search file/folder names; full-text `grep` of file contents (regex or literal, recursive); build shareable browser (`/r/...`) and direct-file (`/raw/...`) URLs.
 
 **Write (only when the server runs with `--edit`; otherwise the API returns `403`):** overwrite an existing text file (with optimistic-concurrency `if_mtime` → `409` on conflict); create files and nested folders via upload; create a folder; rename in place; delete a file or a folder recursively.
 
@@ -66,10 +66,11 @@ Session (always public):
 
 Read:
 
-- `GET /api/capabilities` → `{ version, edit, upload, max_preview_size, auth, grep_mode }` (`grep_mode` is the mode `/api/grep` uses when the request omits `mode`)
+- `GET /api/capabilities` → `{ version, edit, upload, max_preview_size, auth, grep_mode, thumbs }` (`grep_mode` is the mode `/api/grep` uses when the request omits `mode`; `thumbs` is `{ enabled, type, video }` — whether Pillow is importable, which thumbnail variant the UI should ask for, and whether an `ffmpeg` binary is available for video first frames)
 - `GET /api/roots` → `{ "roots": [{ "name", ("path") }] }` (`path` only with `--absolute`)
 - `GET /api/list?root=<r>&path=<p>` → `{ root, path, parent, items:[{ name, path, type, kind, size, mtime }] }` (`path=""` lists the root)
 - `GET /api/stat?root=<r>&path=<p>` → `{ name, path, type, kind, ext, mime, size, mtime, ctime, birthtime, mode, readonly, image, text, ("abs_path") }`
+- `GET /api/thumb?root=<r>&path=<p>&type=tile&v=<mtime>` → image bytes for an **image or a video** (`image/jpeg`, or `image/png` when an image source has alpha). **Size and quality are server-side constants** (`thumbs.THUMB_VARIANTS` — one 480px-long-edge LANCZOS variant at JPEG q80); a client names the variant with `type` and pins the source with `v`, and cannot ask for pixels. Videos are decoded to their **first frame** by the `ffmpeg` binary (`-frames:v 1` → JPEG on `pipe:1`, never a temp file, never the mount), bounded by `-probesize`/`-analyzeduration` and a 15 s wall clock. `400` unknown `type` or a directory · `415` not an image/video, `.svg/.avif/.heic/.heif` (no Pillow backend; render SVG from `/raw` instead), or a container ffmpeg cannot open · `413` image source over 25 MB or 40 MP (videos are not size-gated — only one frame is decoded) · `501` Pillow missing for images, or no `ffmpeg` on PATH for videos · `503` with `Retry-After: 1` when the decode slots are busy (4 image slots, 2 video slots, independent pools) or `Retry-After: 5` when ffmpeg timed out. A matching `v` answers `Cache-Control: private, max-age=31536000, immutable` (plus an ETag), so the browser cache is the primary layer; the server keeps only a bounded in-memory LRU and **never writes a thumbnail into a mount**. With `uvicorn --workers N` each process holds its own LRU.
 - `GET /api/text?root=<r>&path=<p>` → `{ content, encoding, bom, truncated, size, mtime, lines, chars, limit }`; capped at 2 MB; `415` if binary
 - `GET /api/text/chunk?root=<r>&path=<p>&offset=<n>&lines=<n>&v=<mtime>&size=<n>&encoding=<e>` → `{ chunked, content, encoding, bom, size, mtime, offset, next_offset, lines, eof, partial_line }`; feed `next_offset` back until `eof`; `v`/`size` trigger `409` if the file changed; `lines` ≤ 5000
 - `GET /api/search?root=<r>&q=<substr>&limit=<n>` → `{ items:[…], truncated }`; case-insensitive name match, `limit` clamped 1–1000, skips `.git`/`node_modules`/etc., depth ≤ 12
@@ -86,7 +87,7 @@ Write (require `--edit`, else `403`):
 - `POST /api/rename?root=<r>` body `{ path, name }` → `{ ok, path, name }`; `409` if the new name exists
 - `POST /api/delete?root=<r>` body `{ path }` → `{ ok, path, parent, name, type }`; folders delete recursively; the mount root cannot be deleted
 
-Status codes: `400` invalid path/name or not-a-directory · `401` `auth_required`/`bad_password` · `403` capability disabled, `--ignore`d, or OS permission · `404` unknown root or not found · `409` name/mtime conflict · `415` binary read as text · `416` chunk offset past EOF · `500` OS error.
+Status codes: `400` invalid path/name or not-a-directory · `401` `auth_required`/`bad_password` · `403` capability disabled, `--ignore`d, or OS permission · `404` unknown root or not found · `409` name/mtime conflict · `413` image source over the thumbnail gates · `415` binary read as text, or a source without a thumbnail backend · `416` chunk offset past EOF · `500` OS error · `501`/`503` thumbnails unavailable or busy.
 
 ## MCP server (`online-explorer-mcp`)
 

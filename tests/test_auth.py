@@ -49,6 +49,7 @@ def test_password_blocks_api_and_raw(root: Path) -> None:
         "/api/capabilities",
         "/api/roots",
         "/api/list?root=docs&path=",
+        "/api/thumb?root=docs&path=pixel.png",
         "/raw/docs/hello.txt",
     ):
         assert client.get(url).status_code == 401, url
@@ -143,6 +144,7 @@ def test_public_files_opens_only_existing_raw_files(root: Path) -> None:
         "/api/roots",
         "/api/list?root=docs&path=",
         "/api/text?root=docs&path=hello.txt",
+        "/api/thumb?root=docs&path=pixel.png",  # derived previews are not file links
         "/raw/docs/sub",  # a directory is not a leaf file
         "/raw/docs/missing.txt",  # missing files stay behind the password
         "/raw/docs/hidden.log",  # --ignore paths never leak

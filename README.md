@@ -31,8 +31,9 @@ Read-only by default, listening on `0.0.0.0:8000` (same as `python -m http.serve
 - **Delete (off by default)**: remove files and folders (folders go with everything inside them) from the toolbar, a listing row or the properties drawer; enabled by `--edit`, and the UI asks for confirmation first.
 - **Uploads (off by default)**: button and drag-and-drop uploads, including whole folders (directory structure preserved); overwriting existing files asks for confirmation.
 - **Ignored paths**: `--ignore` hides matching files and directories from the tree, listings and search; globs can be repeated or comma-separated (e.g. `--ignore node_modules --ignore '*.log'`), and ignored paths cannot be opened, uploaded or renamed into, or deleted.
+- **Grid view with thumbnails**: a directory switches between list and grid from the toolbar, and the choice is remembered. Image entries show a real thumbnail and video entries show their **first frame** (marked with a play badge); the size and quality are fixed on the server (one variant, Pillow for photos, `ffmpeg` for video), so the tile-density slider only rescales the same bytes and never re-requests them. Thumbnails are cached in three layers — an immutable browser cache keyed by the file version, a per-page element cache, and a bounded in-memory LRU on the server — so a warm client asks only for what it is actually missing, and **nothing is ever written into the shared directories**. SVG is rasterized by the browser from `/raw`; HEIC/AVIF, sources above 25 MB / 40 MP and videos on a host without `ffmpeg` fall back to an icon.
 - **Light/dark theme**: follows the system, can be switched manually and is remembered.
-- **No imaging dependencies**: image dimensions come from a built-in header parser, no Pillow required.
+- **No imaging dependency for metadata**: image dimensions still come from a built-in header parser; Pillow is used only for the grid thumbnails above. Video first frames shell out to a `ffmpeg` binary if the host has one — it is detected at startup, never installed by pip, and videos simply keep their icon when it is missing.
 - **Optional access password (off by default)**: with `--password`, every file and API request requires the password first; the session lives in a browser cookie and ends when the browser closes, and the UI offers a lock action at any time.
 - **Relaxed mode (optional)**: `--public-files` keeps direct `/raw/<root>/<file>` links open without a session, so third-party tools and APIs can fetch files by URL; directory browsing, the JSON API, properties and text previews still require the password.
 - **Security**: path traversal protection (`..`, absolute paths, drive letters, NTFS data streams, symlinks/junctions pointing outside), absolute paths are not exposed to the browser by default, optional access password, HTML previews run in a sandboxed iframe.
@@ -215,6 +216,7 @@ src/online_explorer/
 ├── auth.py         # password session tokens (in-memory, expiry and revocation)
 ├── fs.py           # mounts, path safety, ignore patterns, file classification, image sizes, text encodings
 ├── mcp_server.py   # MCP server wrapping the JSON API as agent tools (optional `mcp` extra)
+├── thumbs.py       # grid thumbnails: server-fixed variants, in-memory LRU (Pillow, plus ffmpeg for video)
 └── static/         # frontend (plain HTML/CSS/JS, no build step)
 tests/              # pytest tests
 ```

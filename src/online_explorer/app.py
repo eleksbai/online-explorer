@@ -17,7 +17,8 @@ from fastapi.staticfiles import StaticFiles
 from . import __version__
 from .api import router as api_router
 from .auth import COOKIE_NAME, DEFAULT_SESSION_TTL, SessionStore
-from .fs import Mount, is_ignored, mime_for
+from .fs import Mount, is_ignored, mime_for, version_matches
+from .thumbs import ThumbCache
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 INDEX_FILE = STATIC_DIR / "index.html"
@@ -52,16 +53,6 @@ def _not_modified_since(if_modified_since: str, last_modified: str) -> bool:
     if modified.tzinfo is None:
         modified = modified.replace(tzinfo=timezone.utc)
     return modified <= since
-
-
-def _raw_version_matches(raw: Optional[str], mtime: float) -> bool:
-    """True when ``?v=`` still matches the file's current mtime (ms precision)."""
-    if not raw:
-        return False
-    try:
-        return abs(float(raw) - mtime) <= 0.0015
-    except ValueError:
-        return False
 
 
 def _open_raw_file(request: Request) -> bool:
@@ -164,6 +155,9 @@ def create_app(
     app.state.sessions: Optional[SessionStore] = (
         SessionStore(password, ttl=session_ttl) if password else None
     )
+    # Thumbnails are process-local by design; nothing is ever written next to
+    # the mounted files, so a restart simply starts the cache empty again.
+    app.state.thumbs = ThumbCache()
 
     @app.middleware("http")
     async def require_session(request: Request, call_next):
@@ -264,7 +258,7 @@ def create_app(
         except OSError as exc:
             raise HTTPException(status_code=404, detail="File not found") from exc
         headers = {"X-Content-Type-Options": "nosniff"}
-        if _raw_version_matches(request.query_params.get("v"), stat.st_mtime):
+        if version_matches(request.query_params.get("v"), stat.st_mtime):
             # The URL embeds the mtime, so the body is immutable per version.
             headers["Cache-Control"] = "private, max-age=31536000, immutable"
         else:

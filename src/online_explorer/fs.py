@@ -170,6 +170,20 @@ def mime_for(name: str) -> str:
     return guessed or "application/octet-stream"
 
 
+def version_matches(raw: Optional[str], mtime: float) -> bool:
+    """True when a ``?v=`` query still matches the file's current mtime.
+
+    URLs carry the mtime with millisecond precision, so a small tolerance keeps
+    a version the client saw immutable even when the float round-trips loosely.
+    """
+    if not raw:
+        return False
+    try:
+        return abs(float(raw) - mtime) <= 0.0015
+    except ValueError:
+        return False
+
+
 # ---------------------------------------------------------------------------
 # Mount points
 # ---------------------------------------------------------------------------

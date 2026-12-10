@@ -35,6 +35,9 @@ dependencies = [
     "fastapi>=0.110",
     "uvicorn[standard]>=0.29",
     "python-multipart>=0.0.9",
+    # Only the grid view's thumbnails need an image library; everything else
+    # (including image dimensions in /api/stat) is parsed from file headers.
+    "pillow>=9.0",
 ]
 
 [project.optional-dependencies]

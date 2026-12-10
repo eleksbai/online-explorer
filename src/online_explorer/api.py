@@ -22,6 +22,7 @@ from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel
 
 from . import __version__
+from . import thumbs
 from .auth import COOKIE_NAME, FAILED_LOGIN_DELAY, SessionStore
 from .fs import (
     Mount,
@@ -35,6 +36,7 @@ from .fs import (
     looks_binary,
     mime_for,
     probe_image,
+    version_matches,
 )
 
 router = APIRouter()
@@ -79,6 +81,10 @@ def _settings(request: Request):
 
 def _sessions(request: Request) -> Optional[SessionStore]:
     return getattr(request.app.state, "sessions", None)
+
+
+def _thumbs(request: Request) -> Optional[thumbs.ThumbCache]:
+    return getattr(request.app.state, "thumbs", None)
 
 
 def _entry_escapes(mount: Mount, entry: os.DirEntry) -> bool:
@@ -324,6 +330,11 @@ def capabilities(request: Request):
         "max_preview_size": TEXT_PREVIEW_LIMIT,
         "auth": settings.password_required,
         "grep_mode": _default_grep_mode(),
+        "thumbs": {
+            "enabled": thumbs.AVAILABLE,
+            "type": thumbs.DEFAULT_VARIANT,
+            "video": thumbs.ffmpeg_available(),
+        },
     }
 
 
@@ -442,6 +453,93 @@ def stat_path(request: Request, root: str, path: str):
         if info:
             result["image"] = info.as_dict()
     return _revalidated(result)
+
+
+def _thumbnail(
+    cache: Optional[thumbs.ThumbCache],
+    target: Path,
+    variant_name: str,
+    info: os.stat_result,
+    video: bool,
+) -> Tuple[bytes, str]:
+    """Cached thumbnail, decoding a bounded number of sources at a time.
+
+    ``video`` picks the backend *and* the slot pool: an ffmpeg run holds its
+    thread far longer than a photo decode, so the two never queue behind each other.
+    """
+    variant = thumbs.check_source(target, variant_name, info.st_size, video=video)
+    key = thumbs.thumb_key(target, info.st_mtime_ns, info.st_size, variant_name)
+    if cache is not None:
+        hit = cache.get(key)
+        if hit is not None:
+            return hit
+    if not thumbs.acquire_slot(video=video):
+        raise thumbs.ThumbnailBusy("Too many thumbnails are being generated")
+    try:
+        # Another request may have built this while we waited for a slot.
+        if cache is not None:
+            hit = cache.get(key)
+            if hit is not None:
+                return hit
+        if video:
+            payload = thumbs.build_video_frame(target, variant)
+        else:
+            payload = thumbs.build_thumbnail(target, variant)
+    finally:
+        thumbs.release_slot(video=video)
+    if cache is None:
+        return payload
+    return cache.put(key, payload[0], payload[1])
+
+
+@router.get("/api/thumb")
+def thumbnail_path(
+    request: Request,
+    root: str,
+    path: str,
+    type: str = thumbs.DEFAULT_VARIANT,
+    v: Optional[str] = None,
+):
+    """Scaled preview of an image, or the first frame of a video.
+
+    Size and quality are server-side constants: a client only names the variant
+    it needs and pins the source version with ``v`` so the answer can be cached
+    forever. A wrong ``v`` costs a revalidation instead of a stale tile. Frames
+    are decoded into memory; nothing is ever written next to the source.
+    """
+    mount = _mount(request, root)
+    target = _existing(request, mount, path)
+    if target.is_dir():
+        raise HTTPException(status_code=400, detail="Not a file")
+    kind = kind_for(target.name)
+    if kind not in ("image", "video"):
+        raise HTTPException(status_code=415, detail="Only images and videos have thumbnails")
+    try:
+        info = target.stat()
+    except OSError as exc:
+        raise HTTPException(
+            status_code=500, detail=_os_detail(request, exc, "Cannot read file")
+        ) from exc
+    try:
+        data, media_type = _thumbnail(
+            _thumbs(request), target, type, info, video=kind == "video"
+        )
+    except thumbs.ThumbError as exc:
+        raise HTTPException(
+            status_code=exc.status,
+            # ffmpeg quotes the input path in its error text, and paths of
+            # absolute mounts do not belong in a browser response.
+            detail=_public_text(request, str(exc)),
+            headers=exc.headers,
+        ) from exc
+    headers = {
+        "X-Content-Type-Options": "nosniff",
+        "ETag": '"' + hashlib.md5(data, usedforsecurity=False).hexdigest() + '"',
+        "Cache-Control": "private, max-age=31536000, immutable"
+        if version_matches(v, info.st_mtime)
+        else "private, no-cache",
+    }
+    return Response(content=data, media_type=media_type, headers=headers)
 
 
 @router.get("/api/text")

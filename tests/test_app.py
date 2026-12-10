@@ -58,12 +58,24 @@ def test_capabilities_are_readonly_by_default(client: TestClient) -> None:
     assert data["edit"] is False
     assert data["upload"] is False
     assert data["grep_mode"] == "fast"
+    assert isinstance(data["thumbs"]["enabled"], bool)
+    assert data["thumbs"]["type"] == "tile"
     assert "title" not in data
 
 
 def test_content_search_has_a_ui_entry(client: TestClient) -> None:
     assert 'data-kind="content"' in client.get("/").text
     assert "/api/grep" in client.get("/static/app.js").text
+
+
+def test_grid_view_has_a_ui_entry(client: TestClient) -> None:
+    script = client.get("/static/app.js").text
+    assert 'data-view="${view}"' in script
+    assert 'id="tile-size"' in script
+    assert "/api/thumb" in script
+    # The client never asks for pixels: size and quality are server constants.
+    thumb_builder = script.split("function thumbUrl(item)")[1].split("\n  }")[0]
+    assert "size" not in thumb_builder.lower()
 
 
 def test_roots(client: TestClient) -> None:
