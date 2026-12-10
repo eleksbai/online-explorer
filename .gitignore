@@ -224,3 +224,6 @@ __marimo__/
 
 # Local scratch space for temporary files
 tmp/
+
+# ripgrep binaries unpacked from vendor/ at build time (see hatch_build.py)
+src/online_explorer/_bin/

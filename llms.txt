@@ -17,7 +17,7 @@ Online Explorer turns one or more directories ("mounts" / "roots") into a web fi
 
 ## Capability declaration
 
-**Read (always available):** list roots; list a directory; stat a path (size, mime, mode, timestamps, image dimensions, text line/char counts); read text files up to 2 MB; stream larger text in line-aligned chunks; search file/folder names; build shareable browser (`/r/...`) and direct-file (`/raw/...`) URLs.
+**Read (always available):** list roots; list a directory; stat a path (size, mime, mode, timestamps, image dimensions, text line/char counts); read text files up to 2 MB; stream larger text in line-aligned chunks; search file/folder names; full-text `grep` of file contents (regex or literal, recursive); build shareable browser (`/r/...`) and direct-file (`/raw/...`) URLs.
 
 **Write (only when the server runs with `--edit`; otherwise the API returns `403`):** overwrite an existing text file (with optimistic-concurrency `if_mtime` → `409` on conflict); create files and nested folders via upload; create a folder; rename in place; delete a file or a folder recursively.
 
@@ -28,6 +28,7 @@ Online Explorer turns one or more directories ("mounts" / "roots") into a web fi
 - `--ignore` globs hide matching paths everywhere — list, stat, search, read and write all return `404`/`403`, so hidden files never leak through status-code differences.
 - With `--password`, every `/api/*` and `/raw/*` request needs a session cookie (obtain one via `POST /api/session`). `--public-files` leaves direct `/raw/<root>/<file>` links open for third-party fetchers while the API stays protected.
 - HTML previews run in a sandboxed iframe; the password is a casual-visitor guard, not a substitute for HTTPS.
+- Full-text `grep` prefers a **bundled ripgrep** binary (shipped in the wheel; ripgrep is MIT/Unlicense, see `vendor/ripgrep/`), then a system `ripgrep`/`grep` on `PATH`. The binary is run without a shell — the pattern and an in-mount directory are passed as argv items — it only ever sees a directory inside the mount, is self-checked with `rg --version` before use, and its output is re-confined and re-filtered here. Set `OE_GREP_BACKEND=python` to disable external engines entirely.
 
 ## Running the server
 
@@ -72,6 +73,7 @@ Read:
 - `GET /api/text?root=<r>&path=<p>` → `{ content, encoding, bom, truncated, size, mtime, lines, chars, limit }`; capped at 2 MB; `415` if binary
 - `GET /api/text/chunk?root=<r>&path=<p>&offset=<n>&lines=<n>&v=<mtime>&size=<n>&encoding=<e>` → `{ chunked, content, encoding, bom, size, mtime, offset, next_offset, lines, eof, partial_line }`; feed `next_offset` back until `eof`; `v`/`size` trigger `409` if the file changed; `lines` ≤ 5000
 - `GET /api/search?root=<r>&q=<substr>&limit=<n>` → `{ items:[…], truncated }`; case-insensitive name match, `limit` clamped 1–1000, skips `.git`/`node_modules`/etc., depth ≤ 12
+- `GET /api/grep?root=<r>&pattern=<re>&path=<p>&ignore_case=<bool>&literal=<bool>&limit=<n>` → `{ root, path, pattern, matches:[{ path, line, text, kind }], returned, truncated, files_matched, backend }`; recursive full-text search (a `grep -rn` that behaves the same on Windows/Linux/containers). `pattern` is a regular expression (`literal=true` matches a fixed string, `ignore_case=true` folds case); respects `--ignore`, skips binary files, dot-folders and noise dirs, `limit` clamped 1–1000; read-only, so no `--edit` needed. Engine priority: a **bundled ripgrep** (the wheel ships official `rg` 16.0.0 for macOS arm64, Windows x86_64, Linux x86_64/aarch64) → a system `rg`/`grep` on `PATH` → a dependency-free Python walker. The native engine does the scanning (much faster on large trees) and every hit is re-verified here for confinement/`--ignore`/size; if none is bundled for the platform, or the tool rejects the pattern (e.g. a look-around `rg`'s engine lacks), the walker runs and logs a one-time warning. `backend` reports which engine answered (`rg` / `grep` / `python`); force one with `OE_GREP_BACKEND=auto|bundled|rg|grep|python`.
 
 Write (require `--edit`, else `403`):
 
@@ -132,6 +134,7 @@ Read-only:
 - `read_text(root, path)` — read a text file (≤ 2 MB)
 - `read_text_chunk(root, path, offset=0, lines=2000, encoding?, v?, size?)` — stream a large text file slice by slice
 - `search(root, q, limit=200)` — find files/folders by name
+- `grep(root, pattern, path="", ignore_case=false, literal=false, limit=200)` — full-text search of file contents (regex or literal), recursive
 - `get_file_url(root, path, download=false)` — shareable browser and raw URLs (computed locally)
 
 Write (require `--edit`):
@@ -142,7 +145,7 @@ Write (require `--edit`):
 - `rename(root, path, name)` — rename in place
 - `delete(root, path)` — delete a file, or a folder recursively
 
-Typical agent flow: `get_capabilities` → `list_roots` → `list_directory`/`search` → `stat_path`/`read_text`; use `read_text_chunk` for files over 2 MB and `get_file_url` to hand back a clickable link.
+Typical agent flow: `get_capabilities` → `list_roots` → `list_directory`/`search`/`grep` → `stat_path`/`read_text`; use `read_text_chunk` for files over 2 MB and `get_file_url` to hand back a clickable link.
 
 ## Links
 

@@ -78,12 +78,14 @@ INSTRUCTIONS = (
     "'..', absolute paths and drive letters are rejected). Paths never contain "
     "the on-disk location unless the server was started with --absolute.\n"
     "Read tools (list_directory, stat_path, read_text, read_text_chunk, search, "
-    "get_file_url, list_roots, get_capabilities) always work. Write tools "
+    "grep, get_file_url, list_roots, get_capabilities) always work. 'search' "
+    "matches file NAMES; 'grep' matches file CONTENTS (regex or literal, "
+    "recursive). Write tools "
     "(save_text, write_file, make_directory, rename, delete) require the "
     "explorer to run with --edit (embedded mode: pass --edit to "
     "online-explorer-mcp); otherwise they fail with a 403.\n"
-    "Typical flow: get_capabilities -> list_roots -> list_directory/search -> "
-    "stat_path/read_text. For text over 2 MB use read_text_chunk. Use "
+    "Typical flow: get_capabilities -> list_roots -> list_directory/search/grep "
+    "-> stat_path/read_text. For text over 2 MB use read_text_chunk. Use "
     "get_file_url to hand back a clickable link."
 )
 
@@ -290,6 +292,28 @@ class ExplorerClient:
     def search(self, root: str, q: str, limit: int = 200) -> Any:
         return self._request(
             "GET", "/api/search", params={"root": root, "q": q, "limit": limit}
+        )
+
+    def grep(
+        self,
+        root: str,
+        pattern: str,
+        path: str = "",
+        ignore_case: bool = False,
+        literal: bool = False,
+        limit: int = 200,
+    ) -> Any:
+        return self._request(
+            "GET",
+            "/api/grep",
+            params={
+                "root": root,
+                "pattern": pattern,
+                "path": path,
+                "ignore_case": "true" if ignore_case else "false",
+                "literal": "true" if literal else "false",
+                "limit": limit,
+            },
         )
 
     # -- write API (server must run with --edit) ---------------------------
@@ -565,8 +589,27 @@ def build_server(client: ExplorerClient) -> Any:
 
     @tool
     def search(root: str, q: str, limit: int = 200) -> dict:
-        """Search file and folder names under a root (case-insensitive substring). limit is clamped to 1..1000."""
+        """Search file and folder NAMES under a root (case-insensitive substring). limit is clamped to 1..1000."""
         return _run(client.search, root, q, limit)
+
+    @tool
+    def grep(
+        root: str,
+        pattern: str,
+        path: str = "",
+        ignore_case: bool = False,
+        literal: bool = False,
+        limit: int = 200,
+    ) -> dict:
+        """Full-text search of file CONTENTS under a directory, recursively (a cross-platform 'grep -rn').
+
+        root: a name from list_roots. path: mount-relative directory to search ('' = the whole root).
+        pattern: a regular expression; set literal=true to match it as a fixed string, ignore_case=true for case-insensitive.
+        Respects the server's --ignore globs and skips binary files, dot-folders and noise dirs (.git, node_modules, ...).
+        Returns matching lines with their file path and 1-based line number. Read-only; does not require --edit.
+        Uses ripgrep/grep when available (the 'backend' field says which) and a built-in walker otherwise; results are identical either way.
+        """
+        return _run(client.grep, root, pattern, _clean_rel(path), ignore_case, literal, limit)
 
     @tool
     def get_file_url(root: str, path: str, download: bool = False) -> dict:

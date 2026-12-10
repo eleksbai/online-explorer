@@ -173,6 +173,7 @@ python -m online_explorer .
 - 加 `--public-files` 后 `/raw/<root>/<文件>` 直链无需口令：知道确切 URL 的任何人都可以下载该文件。目录、不存在的路径、未知根目录以及被 `--ignore` 隐藏的文件仍然保持口令保护，因此隐藏文件不会因为状态码差异而暴露；使用该模式前请确认共享目录中不包含敏感文件。
 - 口令以明文比较、内存存储，不做加密：它只用于阻止随意的访问者，不应替代 HTTPS 与真正的身份认证系统。登录失败会附加固定延迟以减缓猜测。
 - HTML 文件在预览时运行在 `sandbox` iframe 中；直接打开 `/raw/...` 地址则与 `python -m http.server` 行为一致。
+- 全文搜索（`/api/grep`）优先用**随包内置的 ripgrep**（wheel 里带了官方 `rg` 16.0.0，覆盖 macOS arm64、Windows x86_64、Linux x86_64/aarch64；ripgrep 为 MIT/Unlicense 许可，见 `vendor/ripgrep/`），其次是 `PATH` 上的系统 `ripgrep`/`grep`，最后退回内置的纯 Python 遍历（不得不使用时打印一次警告）。调用二进制时不经过 shell——搜索模式与挂载目录内的路径都作为参数传入——使用前会用 `rg --version` 自检，且每条命中都会重新校验是否越界并套用 `--ignore` 后才返回。设置 `OE_GREP_BACKEND=python` 可强制只用内置遍历。
 
 ## Agent 接入（MCP）
 
@@ -190,7 +191,7 @@ online-explorer-mcp --url http://127.0.0.1:8000 [--password 口令]
 online-explorer-mcp --mount ./docs --mount ./assets --edit
 ```
 
-共提供 13 个工具：`get_capabilities`、`list_roots`、`list_directory`、`stat_path`、`read_text`、`read_text_chunk`、`search`、`get_file_url`，以及（在服务以 `--edit` 启动时的）`save_text`、`write_file`、`make_directory`、`rename`、`delete`。每个工具都接收 `root` 名称与相对挂载点的路径 `path`，并沿用相同的路径安全、`--ignore` 与口令规则。参数、返回值与宿主配置示例见 [`llms.txt`](llms.txt)。
+共提供 14 个工具：`get_capabilities`、`list_roots`、`list_directory`、`stat_path`、`read_text`、`read_text_chunk`、`search`（按文件名）、`grep`（全文内容搜索）、`get_file_url`，以及（在服务以 `--edit` 启动时的）`save_text`、`write_file`、`make_directory`、`rename`、`delete`。每个工具都接收 `root` 名称与相对挂载点的路径 `path`，并沿用相同的路径安全、`--ignore` 与口令规则。参数、返回值与宿主配置示例见 [`llms.txt`](llms.txt)。
 
 ## 开发
 

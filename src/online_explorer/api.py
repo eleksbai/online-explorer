@@ -4,14 +4,18 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
+import platform
+import re
 import shutil
 import stat
+import subprocess
 import sys
 import tempfile
 import time
 from pathlib import Path
-from typing import List, Optional
+from typing import Dict, List, Optional, Tuple
 
 from fastapi import APIRouter, File, HTTPException, Request, UploadFile
 from fastapi.responses import JSONResponse, Response
@@ -48,6 +52,16 @@ TEXT_CHUNK_BYTES = 512 * 1024
 CHUNK_ENCODINGS = ("utf-8", "gb18030", "big5", "shift_jis", "euc_kr", "latin-1")
 #: Directories that only add noise to search results.
 SEARCH_SKIP_DIRS = {"__pycache__", "node_modules", ".git", ".venv", ".idea", ".pytest_cache"}
+
+#: Full-text search (``/api/grep``) guardrails. The walk is pure Python and
+#: dependency-free so it behaves identically on Windows, Linux and inside slim
+#: containers, where an external ``grep``/``rg`` binary is usually absent.
+GREP_MAX_FILE_SIZE = 10 * 1024 * 1024  #: skip files larger than this
+GREP_MAX_LINE = 400  #: truncate very long matching lines in the response
+GREP_DEFAULT_LIMIT = 200
+GREP_MAX_LIMIT = 1000
+GREP_MAX_SCANNED = 60000  #: stop after visiting this many entries
+GREP_MAX_DEPTH = 12  #: do not descend past this directory depth
 
 
 # ---------------------------------------------------------------------------
@@ -945,3 +959,367 @@ def search_files(request: Request, root: str, q: str = "", limit: int = 200):
         )
     )
     return _revalidated({"items": results, "truncated": truncated})
+
+
+def _grep_file(
+    full: Path, rel: str, regex: "re.Pattern[str]", kind: str, budget: int
+) -> Optional[List[dict]]:
+    """Return the matching lines of one file, or ``None`` if binary/unreadable.
+
+    The file is read whole only after a size check upstream, and a binary sniff
+    on the first 8 KB skips images, archives and executables cheaply. Text is
+    decoded with the same multi-encoding detector the previews use, so non-UTF-8
+    files (gb18030, big5, shift_jis, UTF-16 ...) still match.
+    """
+    if budget <= 0:
+        return []
+    try:
+        raw = full.read_bytes()
+    except OSError:
+        return None
+    if not raw or looks_binary(raw[:8192]):
+        return None
+    text, _encoding, _bom = decode_text(raw)
+    found: List[dict] = []
+    for lineno, line in enumerate(text.split("\n"), 1):
+        if line.endswith("\r"):
+            line = line[:-1]
+        if regex.search(line):
+            snippet = line if len(line) <= GREP_MAX_LINE else line[:GREP_MAX_LINE] + "…"
+            found.append({"path": rel, "line": lineno, "text": snippet, "kind": kind})
+            if len(found) >= budget:
+                break
+    return found
+
+
+def _grep_python(
+    mount: Mount, base: Path, regex: "re.Pattern[str]", ignore, limit: int
+) -> dict:
+    """Pure-Python recursive grep: the correctness baseline and fallback.
+
+    Dependency-free and identical on every platform, so it runs whenever no
+    external engine is available or one rejects the pattern.
+    """
+    matches: List[dict] = []
+    scanned = 0
+    truncated = False
+    for dirpath, dirnames, filenames in os.walk(base):
+        depth = len(Path(dirpath).relative_to(base).parts)
+        if depth >= GREP_MAX_DEPTH:
+            dirnames[:] = []
+        else:
+            dirnames[:] = sorted(
+                name
+                for name in dirnames
+                if not name.startswith(".")
+                and name not in SEARCH_SKIP_DIRS
+                and mount.contains(Path(dirpath) / name)
+                and not is_ignored(ignore, _child_rel(mount.path, dirpath, name))
+            )
+        for name in sorted(filenames):
+            if truncated or scanned > GREP_MAX_SCANNED:
+                truncated = True
+                break
+            full = Path(dirpath) / name
+            rel = _child_rel(mount.path, dirpath, name)
+            scanned += 1
+            if is_ignored(ignore, rel):
+                continue
+            if full.is_symlink() and not mount.contains(full):
+                continue
+            try:
+                size = full.stat().st_size
+            except OSError:
+                continue
+            if not size or size > GREP_MAX_FILE_SIZE:
+                continue
+            found = _grep_file(full, rel, regex, kind_for(name, False), limit - len(matches))
+            if found is None:
+                continue
+            matches.extend(found)
+            if len(matches) >= limit:
+                truncated = True
+                break
+        if truncated:
+            break
+    return {"matches": matches, "truncated": truncated}
+
+
+#: Cached ``shutil.which`` lookups so a request does not re-scan ``PATH``.
+_GREP_TOOL_CACHE: Dict[str, Optional[str]] = {}
+
+_LOGGER = logging.getLogger("online_explorer")
+
+#: Canonical bundled-ripgrep file name per ``(sys.platform, machine)``, matching
+#: the archive under ``vendor/ripgrep``. Platforms not listed here have no
+#: bundled binary and fall back to a system engine or the Python walker.
+_BUNDLED_RIPGREP = {
+    ("darwin", "arm64"): "rg-aarch64-apple-darwin",
+    ("darwin", "aarch64"): "rg-aarch64-apple-darwin",
+    ("win32", "amd64"): "rg-x86_64-pc-windows-msvc.exe",
+    ("win32", "x86_64"): "rg-x86_64-pc-windows-msvc.exe",
+    ("linux", "x86_64"): "rg-x86_64-unknown-linux-musl",
+    ("linux", "amd64"): "rg-x86_64-unknown-linux-musl",
+    ("linux", "aarch64"): "rg-aarch64-unknown-linux-musl",
+    ("linux", "arm64"): "rg-aarch64-unknown-linux-musl",
+}
+
+#: Memoized bundled-binary self-check result and the "fell back" warning flag.
+_BUNDLED_RG_PATH: Optional[str] = None
+_BUNDLED_RG_CHECKED: bool = False
+_GREP_WARNED_PYTHON: bool = False
+
+
+def _bundled_ripgrep() -> Optional[str]:
+    """Absolute path to the ripgrep bundled for this platform, verified once.
+
+    Returns ``None`` when there is no bundled binary for the current
+    platform/architecture, or when it fails a ``--version`` self-check (wrong
+    architecture, unreadable, or a lost exec bit on a read-only install). The
+    outcome is memoized so the check runs at most once per process.
+    """
+    global _BUNDLED_RG_PATH, _BUNDLED_RG_CHECKED
+    if _BUNDLED_RG_CHECKED:
+        return _BUNDLED_RG_PATH
+    _BUNDLED_RG_CHECKED = True
+    name = _BUNDLED_RIPGREP.get((sys.platform, platform.machine().lower()))
+    if not name:
+        return None
+    path = Path(__file__).resolve().parent / "_bin" / name
+    if not path.is_file():
+        return None
+    if os.name != "nt":
+        # Wheels do not carry the exec bit; restore it so the binary can run.
+        try:
+            if not os.access(path, os.X_OK):
+                os.chmod(path, 0o755)
+        except OSError:
+            pass
+    try:
+        done = subprocess.run(
+            [str(path), "--version"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=10,
+        )
+        if done.returncode == 0:
+            _BUNDLED_RG_PATH = str(path)
+    except (OSError, subprocess.SubprocessError):
+        _BUNDLED_RG_PATH = None
+    return _BUNDLED_RG_PATH
+
+
+def _warn_python_grep() -> None:
+    """Emit a one-time warning that grep fell back to the slow Python walker."""
+    global _GREP_WARNED_PYTHON
+    if _GREP_WARNED_PYTHON:
+        return
+    _GREP_WARNED_PYTHON = True
+    _LOGGER.warning(
+        "Full-text search fell back to the slower built-in Python walker: no "
+        "ripgrep is bundled for this platform (%s/%s) and neither rg nor grep "
+        "was found on PATH. Fast-path platforms: macOS arm64, Windows x86_64, "
+        "Linux x86_64/aarch64.",
+        sys.platform,
+        platform.machine(),
+    )
+
+
+def _grep_backend() -> Tuple[Optional[str], Optional[str]]:
+    """Pick a search engine: bundled rg > system rg > grep > built-in Python.
+
+    ``OE_GREP_BACKEND`` forces one (``auto`` | ``bundled`` | ``rg`` | ``grep`` |
+    ``python``). An external engine is only a speed-up: every hit it returns is
+    re-checked in Python, and the walker runs whenever no tool is available or
+    the chosen tool rejects the pattern.
+    """
+    pref = os.environ.get("OE_GREP_BACKEND", "auto").strip().lower()
+    if pref == "python":
+        return None, None
+
+    def which(name: str) -> Optional[str]:
+        if name not in _GREP_TOOL_CACHE:
+            _GREP_TOOL_CACHE[name] = shutil.which(name)
+        return _GREP_TOOL_CACHE[name]
+
+    bundled = _bundled_ripgrep()
+    if pref == "bundled":
+        return ("rg", bundled) if bundled else (None, None)
+    if pref == "rg":
+        tool = bundled or which("rg")
+        return ("rg", tool) if tool else (None, None)
+    if pref == "grep":
+        tool = which("grep")
+        return ("grep", tool) if tool else (None, None)
+    if bundled:
+        return "rg", bundled
+    if which("rg"):
+        return "rg", which("rg")
+    if which("grep"):
+        return "grep", which("grep")
+    return None, None
+
+
+def _grep_external(
+    backend: str,
+    tool: str,
+    base: Path,
+    base_rel: str,
+    pattern: str,
+    literal: bool,
+    ignore_case: bool,
+    ignore,
+    limit: int,
+) -> Optional[dict]:
+    """Run ``rg``/``grep`` and normalize its hits, or return ``None`` to fall back.
+
+    The tool is never run through a shell (pattern and path are argv items) and
+    only ever sees ``base``, which is inside the mount. Its output is treated as
+    untrusted: each hit is re-confined to ``base`` and re-checked against
+    ``--ignore``, the noise-directory rules and the size cap, so results match the
+    Python walker. ``None`` means "unavailable or errored" (e.g. a regex feature
+    ``rg`` lacks), and the caller then runs the pure-Python walker.
+    """
+    args = [tool]
+    if backend == "rg":
+        args += [
+            "--null", "--line-number", "--with-filename", "--no-heading",
+            "--color", "never", "--no-messages", "--hidden", "--no-ignore",
+            "--max-filesize", f"{max(1, GREP_MAX_FILE_SIZE // (1024 * 1024))}M",
+        ]
+        for noise in sorted(SEARCH_SKIP_DIRS):
+            args += ["--glob", f"!{noise}/"]
+        if ignore_case:
+            args += ["--ignore-case"]
+        if literal:
+            args += ["--fixed-strings"]
+    else:  # grep
+        args += ["-r", "-n", "-H", "-I", "-Z"]
+        if ignore_case:
+            args += ["-i"]
+        args += ["-F" if literal else "-P"]
+    args += ["-e", pattern, str(base)]
+
+    try:
+        proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    except OSError:
+        return None
+
+    matches: List[dict] = []
+    sizes: Dict[str, int] = {}
+    truncated = False
+    base_str = str(base)
+    stdout = proc.stdout
+    try:
+        for raw in stdout or ():
+            record = raw[:-1] if raw.endswith(b"\n") else raw
+            sep = record.find(b"\x00")
+            colon = record.find(b":", sep + 1) if sep >= 0 else -1
+            if sep < 0 or colon < 0:
+                continue
+            try:
+                lineno = int(record[sep + 1:colon])
+            except ValueError:
+                continue
+            hit = os.fsdecode(record[:sep])
+            try:
+                rel_to_base = os.path.relpath(hit, base_str)
+            except ValueError:
+                continue
+            if rel_to_base.startswith("..") or os.path.isabs(rel_to_base):
+                continue  # confinement: never accept a hit outside base
+            rel_posix = rel_to_base.replace(os.sep, "/")
+            rel = f"{base_rel}/{rel_posix}" if base_rel else rel_posix
+            if is_ignored(ignore, rel):
+                continue
+            parts = rel.split("/")
+            if any(seg.startswith(".") or seg in SEARCH_SKIP_DIRS for seg in parts[:-1]):
+                continue
+            if rel not in sizes:
+                try:
+                    sizes[rel] = os.stat(hit).st_size
+                except OSError:
+                    sizes[rel] = -1
+            if sizes[rel] <= 0 or sizes[rel] > GREP_MAX_FILE_SIZE:
+                continue
+            text = record[colon + 1:].decode("utf-8", "replace")
+            if text.endswith("\r"):
+                text = text[:-1]
+            snippet = text if len(text) <= GREP_MAX_LINE else text[:GREP_MAX_LINE] + "…"
+            matches.append(
+                {"path": rel, "line": lineno, "text": snippet, "kind": kind_for(parts[-1], False)}
+            )
+            if len(matches) >= limit:
+                truncated = True
+                break
+    finally:
+        if stdout is not None:
+            stdout.close()
+        if proc.poll() is None:
+            proc.kill()
+        returncode = proc.wait()
+    if returncode == 2 and not truncated:
+        return None  # engine rejected the pattern or failed: use the Python walker
+    return {"matches": matches, "truncated": truncated}
+
+
+@router.get("/api/grep")
+def grep_files(
+    request: Request,
+    root: str,
+    pattern: str,
+    path: str = "",
+    ignore_case: bool = False,
+    literal: bool = False,
+    limit: int = GREP_DEFAULT_LIMIT,
+):
+    """Full-text search: lines matching ``pattern`` in text files under a directory.
+
+    A cross-platform ``grep -rn``. When ``rg`` or ``grep`` is on ``PATH`` it does
+    the heavy lifting (much faster on large trees) and every hit is re-verified
+    here; otherwise — or if the tool rejects the pattern — a pure-Python walker
+    runs, so behaviour is identical on Windows, Linux and slim containers.
+    Read-only, so it needs no ``--edit``. Force the engine with
+    ``OE_GREP_BACKEND=auto|rg|grep|python``.
+    """
+    mount = _mount(request, root)
+    base = _existing(request, mount, path)
+    if not base.is_dir():
+        raise HTTPException(status_code=400, detail="Not a directory")
+    if not pattern:
+        raise HTTPException(status_code=400, detail="pattern must not be empty")
+    flags = re.IGNORECASE if ignore_case else 0
+    try:
+        regex = re.compile(re.escape(pattern) if literal else pattern, flags)
+    except re.error as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid pattern: {exc}") from exc
+
+    ignore = _settings(request).ignore
+    limit = max(1, min(limit, GREP_MAX_LIMIT))
+    base_rel = mount.relative(base) if base != mount.path else ""
+
+    backend, tool = _grep_backend()
+    if tool is None:
+        _warn_python_grep()
+    result = (
+        _grep_external(backend, tool, base, base_rel, pattern, literal, ignore_case, ignore, limit)
+        if tool
+        else None
+    )
+    if result is None:
+        backend = "python"
+        result = _grep_python(mount, base, regex, ignore, limit)
+
+    matches = result["matches"]
+    return _revalidated(
+        {
+            "root": root,
+            "path": base_rel,
+            "pattern": pattern,
+            "matches": matches,
+            "returned": len(matches),
+            "truncated": result["truncated"],
+            "files_matched": len({item["path"] for item in matches}),
+            "backend": backend,
+        }
+    )

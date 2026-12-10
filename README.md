@@ -171,6 +171,7 @@ So a normal refresh only pulls what changed, and everything else comes from the 
 - With `--public-files`, direct `/raw/<root>/<file>` links need no password: anyone who knows the exact URL can download that file. Directories, missing paths, unknown roots and paths hidden by `--ignore` still require the password, so hidden files never leak through status-code differences; make sure the shared directories hold nothing sensitive before enabling it.
 - The password is compared in plaintext and kept in memory, unencrypted: it only keeps casual visitors out and is no substitute for HTTPS or a real authentication system. Failed logins add a fixed delay to slow guessing.
 - HTML files preview inside a `sandbox` iframe; opening `/raw/...` directly behaves like `python -m http.server`.
+- Full-text search (`/api/grep`) prefers a **bundled ripgrep** (the wheel ships the official `rg` 16.0.0 for macOS arm64, Windows x86_64 and Linux x86_64/aarch64; ripgrep is MIT/Unlicense, see `vendor/ripgrep/`), then a system `ripgrep`/`grep` on `PATH`, and finally a built-in Python walker (which logs a one-time warning when it has to be used). The binary is run without a shell — the pattern and an in-mount directory are passed as arguments — it is self-checked with `rg --version`, and every match is re-checked against the mount boundary and `--ignore` before it is returned. Set `OE_GREP_BACKEND=python` to always use the walker.
 
 ## Agent integration (MCP)
 
@@ -188,7 +189,7 @@ online-explorer-mcp --url http://127.0.0.1:8000 [--password SECRET]
 online-explorer-mcp --mount ./docs --mount ./assets --edit
 ```
 
-It exposes 13 tools: `get_capabilities`, `list_roots`, `list_directory`, `stat_path`, `read_text`, `read_text_chunk`, `search`, `get_file_url`, and (when the server runs with `--edit`) `save_text`, `write_file`, `make_directory`, `rename`, `delete`. Every tool takes a `root` name and a mount-relative `path`; the same path-safety, `--ignore` and password rules apply. See [`llms.txt`](llms.txt) for arguments, responses and an example host configuration.
+It exposes 14 tools: `get_capabilities`, `list_roots`, `list_directory`, `stat_path`, `read_text`, `read_text_chunk`, `search` (by file name), `grep` (full-text content search), `get_file_url`, and (when the server runs with `--edit`) `save_text`, `write_file`, `make_directory`, `rename`, `delete`. Every tool takes a `root` name and a mount-relative `path`; the same path-safety, `--ignore` and password rules apply. See [`llms.txt`](llms.txt) for arguments, responses and an example host configuration.
 
 ## Development
 
