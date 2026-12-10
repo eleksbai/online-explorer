@@ -80,7 +80,8 @@ INSTRUCTIONS = (
     "Read tools (list_directory, stat_path, read_text, read_text_chunk, search, "
     "grep, get_file_url, list_roots, get_capabilities) always work. 'search' "
     "matches file NAMES; 'grep' matches file CONTENTS (regex or literal, "
-    "recursive). Write tools "
+    "recursive; grep mode=strict when the pattern has non-ASCII characters and "
+    "the files may be saved without a BOM in a legacy encoding). Write tools "
     "(save_text, write_file, make_directory, rename, delete) require the "
     "explorer to run with --edit (embedded mode: pass --edit to "
     "online-explorer-mcp); otherwise they fail with a 403.\n"
@@ -302,6 +303,7 @@ class ExplorerClient:
         ignore_case: bool = False,
         literal: bool = False,
         limit: int = 200,
+        mode: str = "fast",
     ) -> Any:
         return self._request(
             "GET",
@@ -313,6 +315,7 @@ class ExplorerClient:
                 "ignore_case": "true" if ignore_case else "false",
                 "literal": "true" if literal else "false",
                 "limit": limit,
+                "mode": mode,
             },
         )
 
@@ -600,6 +603,7 @@ def build_server(client: ExplorerClient) -> Any:
         ignore_case: bool = False,
         literal: bool = False,
         limit: int = 200,
+        mode: str = "fast",
     ) -> dict:
         """Full-text search of file CONTENTS under a directory, recursively (a cross-platform 'grep -rn').
 
@@ -607,9 +611,9 @@ def build_server(client: ExplorerClient) -> Any:
         pattern: a regular expression; set literal=true to match it as a fixed string, ignore_case=true for case-insensitive.
         Respects the server's --ignore globs and skips binary files, dot-folders and noise dirs (.git, node_modules, ...).
         Returns matching lines with their file path and 1-based line number. Read-only; does not require --edit.
-        Uses ripgrep/grep when available (the 'backend' field says which) and a built-in walker otherwise; results are identical either way.
+        mode=fast lets the search engine write the result lines and is the fastest; the 'backend' field says which one answered (rg / grep / rg+python / python). Fast misses hits whose pattern contains non-ASCII characters in files saved without a BOM in a legacy encoding (gbk, gb18030, big5, shift_jis, euc_kr, latin-1). Pass mode=strict for such a target: it never misses, because a non-ASCII pattern is then searched by the built-in walker and an ASCII one only uses ripgrep to name the files.
         """
-        return _run(client.grep, root, pattern, _clean_rel(path), ignore_case, literal, limit)
+        return _run(client.grep, root, pattern, _clean_rel(path), ignore_case, literal, limit, mode)
 
     @tool
     def get_file_url(root: str, path: str, download: bool = False) -> dict:

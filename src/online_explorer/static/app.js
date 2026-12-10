@@ -195,6 +195,9 @@
     theme: 'light',
     navToken: 0,
     filter: '',
+    searchKind: 'name',
+    grepMode: 'fast',
+    jumpLine: 0,
   };
 
   const treeState = {
@@ -520,6 +523,7 @@
     state.dirty = false;
     state.file = null;
     state.dir = null;
+    state.jumpLine = Number(options.line) || 0;
     updateHistory(root, path, options.replace);
     syncRootTabs();
     await renderCurrent();
@@ -1090,24 +1094,53 @@
     revealActiveRow();
 
     try {
-      switch (stat.kind) {
-        case 'image': renderImage(shell, stat); break;
-        case 'video': renderVideo(shell, stat); break;
-        case 'audio': renderAudio(shell, stat); break;
-        case 'pdf': renderPdf(shell, stat); break;
-        case 'html': renderHtmlFile(shell, stat, token); break;
-        case 'markdown': await renderMarkdownFile(shell, stat, token); break;
-        case 'csv': await renderCsvFile(shell, stat, token); break;
-        case 'json': await renderJsonFile(shell, stat, token); break;
-        case 'code':
-        case 'text': await renderCodeFile(shell, stat, token); break;
-        default: renderUnsupported(shell, stat);
+      if (state.jumpLine && JUMP_SOURCE_KINDS.includes(stat.kind)) {
+        // Rendered markdown/HTML/CSV/JSON cannot show a source line, so a jump
+        // from a content search opens the file as text and offers the switch back.
+        await renderCodeFile(shell, stat, token);
+        if (token !== state.navToken) return;
+        addRenderedViewButton(shell, stat);
+      } else {
+        await renderRegularFileView(shell, stat, token);
       }
     } catch (err) {
       if (token !== state.navToken) return;
       shell.innerHTML = errorCard(err.message, true);
       bindRetry(shell);
     }
+  }
+
+  const JUMP_SOURCE_KINDS = ['markdown', 'html', 'json', 'csv'];
+
+  async function renderRegularFileView(shell, stat, token) {
+    switch (stat.kind) {
+      case 'image': renderImage(shell, stat); break;
+      case 'video': renderVideo(shell, stat); break;
+      case 'audio': renderAudio(shell, stat); break;
+      case 'pdf': renderPdf(shell, stat); break;
+      case 'html': renderHtmlFile(shell, stat, token); break;
+      case 'markdown': await renderMarkdownFile(shell, stat, token); break;
+      case 'csv': await renderCsvFile(shell, stat, token); break;
+      case 'json': await renderJsonFile(shell, stat, token); break;
+      case 'code':
+      case 'text': await renderCodeFile(shell, stat, token); break;
+      default: renderUnsupported(shell, stat);
+    }
+  }
+
+  function addRenderedViewButton(shell, stat) {
+    const head = shell.querySelector('.code-head');
+    if (!head) return;
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'btn small ghost';
+    btn.textContent = '渲染视图';
+    btn.title = '返回按内容渲染的预览';
+    btn.addEventListener('click', () => {
+      state.jumpLine = 0;
+      renderCurrent();
+    });
+    head.appendChild(btn);
   }
 
   // ---------------------------------------------------------- previewers
@@ -1549,6 +1582,39 @@
     return api(textChunkUrl(stat, offset, encoding, size));
   }
 
+  // A content-search click carries a line number; the marker is positioned from
+  // the pre's own metrics because .code-body and .code-gutter share a line box.
+  function revealCodeLine(container, line, loadedLines) {
+    const scroll = container.querySelector('.code-scroll');
+    const pre = container.querySelector('.code-body');
+    if (!scroll || !pre || line <= 0) return;
+    const style = getComputedStyle(pre);
+    const lineHeight = parseFloat(style.lineHeight) || 20;
+    const padTop = parseFloat(style.paddingTop) || 0;
+    const target = Math.min(line, Math.max(1, loadedLines));
+    if (target < line) toast(`第 ${line} 行不在已加载范围内，已定位到第 ${target} 行`);
+    const previous = pre.querySelector('.code-mark');
+    if (previous) previous.remove();
+    const mark = document.createElement('div');
+    mark.className = 'code-mark';
+    mark.style.top = `${padTop + (target - 1) * lineHeight}px`;
+    mark.style.height = `${lineHeight}px`;
+    pre.appendChild(mark);
+    scroll.scrollTop = Math.max(0, padTop + (target - 1) * lineHeight - Math.round(scroll.clientHeight / 3));
+  }
+
+  async function revealCodeLineChunked(view, token, line, loadedOf, loadMore) {
+    // A chunked file only holds TEXT_CHUNK_LINES per fetch, so walk the loader
+    // forward until the hit is actually in the DOM.
+    for (let round = 0; round < 15 && loadedOf() < line && token === state.navToken; round += 1) {
+      const before = loadedOf();
+      await loadMore();
+      if (loadedOf() <= before) break;
+    }
+    if (token !== state.navToken) return;
+    revealCodeLine(view.wrap, line, loadedOf());
+  }
+
   async function renderCodeFile(shell, stat, token) {
     const limit = state.capabilities.max_preview_size || 0;
     if (limit > 0 && stat.size > limit) {
@@ -1570,9 +1636,13 @@
       sliced.truncated && !data.truncated ? { warn: true, text: `仅渲染前 ${MAX_RENDER_LINES} 行` } : null,
     ];
     const head = buildHead(`${lang === 'text' ? '纯文本' : lang.toUpperCase()} · ${data.encoding.toUpperCase()} · ${data.lines} 行`, null);
+    const view = buildCodeView(sliced.text, lang);
     shell.appendChild(head);
-    shell.appendChild(buildCodeView(sliced.text, lang));
+    shell.appendChild(view);
     shell.appendChild(statusBar(stat, chips));
+    if (state.jumpLine) {
+      revealCodeLine(view, state.jumpLine, sliced.text.split('\n').length);
+    }
   }
 
   async function renderChunkedCodeFile(shell, stat, token) {
@@ -1711,6 +1781,9 @@
 
     appendChunk(first);
     refreshUi();
+    if (state.jumpLine) {
+      await revealCodeLineChunked(view, token, state.jumpLine, () => loaded, loadMore);
+    }
   }
 
   // ---------------------------------------------------------- markdown
@@ -2846,6 +2919,105 @@
     }
   }
 
+  // /api/grep searches contents; the box is a keyword box, so the query is
+  // matched literally and case-insensitively, which is also what
+  // highlightMatch() draws back onto the line.
+  async function runContentSearch(query) {
+    if (!query) return;
+    searchMode = true;
+    const tree = $('#tree');
+    const box = $('#search-results');
+    tree.hidden = true;
+    box.hidden = false;
+    box.innerHTML = '<div class="search-empty">正在搜索文件内容…</div>';
+    try {
+      const params = new URLSearchParams({
+        root: state.root,
+        pattern: query,
+        path: '',
+        literal: 'true',
+        ignore_case: 'true',
+        limit: '200',
+        mode: state.grepMode,
+      });
+      const data = await api(`/api/grep?${params.toString()}`);
+      if (searchMode) renderGrepResults(data, query);
+    } catch (err) {
+      if (searchMode) box.innerHTML = `<div class="search-empty">${esc(err.message)}</div>`;
+    }
+  }
+
+  function grepHeadHtml(data, query) {
+    const files = new Set(data.matches.map((hit) => hit.path)).size;
+    const label = data.matches.length
+      ? `命中 ${data.matches.length} 处 · ${files} 个文件${data.truncated ? '（已截断）' : ''}`
+      : `没有找到 “${esc(query)}”`;
+    const seg = [
+      ['fast', '快速'],
+      ['strict', '精确'],
+    ].map(([mode, text]) => `<button type="button" data-gmode="${mode}" class="${state.grepMode === mode ? 'active' : ''}">${text}</button>`).join('');
+    return `<div class="grep-head"><span>${label}</span><span class="spacer"></span><div class="seg">${seg}</div></div>`;
+  }
+
+  function grepHintHtml(data, query) {
+    if (state.grepMode === 'strict') {
+      return `<div class="grep-hint">精确模式逐文件按编码解码，旧编码文件也不会漏（引擎 ${esc(data.backend)}）。</div>`;
+    }
+    if (!/[^\x00-\x7F]/.test(query)) return '';
+    return '<div class="grep-hint">快速模式按字节匹配，无 BOM 的 gbk / big5 / latin-1 等旧编码文件可能漏掉；切「精确」可保证不漏。</div>';
+  }
+
+  function renderGrepResults(data, query) {
+    const box = $('#search-results');
+    const head = grepHeadHtml(data, query);
+    const hint = grepHintHtml(data, query);
+    if (!data.matches.length) {
+      box.innerHTML = `${head}${hint}<div class="search-empty">没有文件内容包含 “${esc(query)}”。<br>可以换个更短的关键词、改用「文件名」标签搜名字，或切到「精确」标签搜旧编码文件。</div>`;
+      bindGrepModeControls(query);
+      return;
+    }
+    const groups = [];
+    const byPath = new Map();
+    data.matches.forEach((hit) => {
+      let group = byPath.get(hit.path);
+      if (!group) {
+        group = { path: hit.path, kind: hit.kind, hits: [] };
+        byPath.set(hit.path, group);
+        groups.push(group);
+      }
+      group.hits.push(hit);
+    });
+    const body = groups.map((group) => {
+      const name = group.path.split('/').pop();
+      const dir = group.path.slice(0, group.path.length - name.length);
+      const rows = group.hits.map((hit) => `<div class="grep-hit" data-path="${esc(group.path)}" data-line="${hit.line}">` +
+        `<span class="gh-line">${hit.line}</span><span class="gh-text">${highlightMatch(hit.text, query)}</span></div>`).join('');
+      return `<div class="grep-file">${fileIcon({ name, type: 'file', kind: group.kind })}<b>${esc(name)}</b>` +
+        `<span class="gf-dir">${esc(dir || '/')}</span><em>${group.hits.length}</em></div>${rows}`;
+    }).join('');
+    box.innerHTML = head + hint + body;
+    box.querySelectorAll('.grep-hit').forEach((row) => {
+      row.addEventListener('click', () => {
+        const path = row.dataset.path;
+        const line = Number(row.dataset.line) || 0;
+        clearSearch(true);
+        navigate(state.root, path, { line });
+      });
+    });
+    bindGrepModeControls(query);
+  }
+
+  function bindGrepModeControls(query) {
+    const box = $('#search-results');
+    box.querySelectorAll('[data-gmode]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        if (state.grepMode === btn.dataset.gmode) return;
+        state.grepMode = btn.dataset.gmode;
+        runContentSearch(query);
+      });
+    });
+  }
+
   function clearSearch(clearInput = true) {
     const input = $('#search');
     if (clearInput && input) input.value = '';
@@ -2853,6 +3025,34 @@
     exitSearchResults();
     const clearBtn = $('#search-clear');
     if (clearBtn) clearBtn.hidden = !(input && input.value);
+    renderTree();
+  }
+
+  const SEARCH_PLACEHOLDER = {
+    name: '筛选文件，Enter 全局搜索',
+    content: '搜索文件内容，Enter 开始',
+  };
+
+  function setSearchKind(kind) {
+    const next = kind === 'content' ? 'content' : 'name';
+    const changed = next !== state.searchKind;
+    state.searchKind = next;
+    const input = $('#search');
+    if (input) input.placeholder = SEARCH_PLACEHOLDER[next];
+    $$('#search-modes .search-mode').forEach((btn) => {
+      const on = btn.dataset.kind === next;
+      btn.classList.toggle('active', on);
+      btn.setAttribute('aria-pressed', on ? 'true' : 'false');
+    });
+    if (!changed) return;
+    const query = input ? (input.value || '').trim() : '';
+    // Narrowing the tree by substring is a name-only idea: in content mode the
+    // input feeds /api/grep on Enter, so the tree is left as it was.
+    state.filter = next === 'name' ? query.toLowerCase() : '';
+    if (searchMode) {
+      if (next === 'content' && query) runContentSearch(query);
+      else exitSearchResults();
+    }
     renderTree();
   }
 
@@ -2867,18 +3067,28 @@
 
     input.addEventListener('input', () => {
       if (searchMode) exitSearchResults();
+      if (state.searchKind === 'content') {
+        if (clearBtn) clearBtn.hidden = !input.value;
+        return;
+      }
       applyFilter();
     });
     input.addEventListener('keydown', (event) => {
       if (event.key === 'Enter') {
         event.preventDefault();
-        runGlobalSearch((input.value || '').trim());
+        const query = (input.value || '').trim();
+        if (state.searchKind === 'content') runContentSearch(query);
+        else runGlobalSearch(query);
       } else if (event.key === 'Escape') {
         clearSearch();
         input.blur();
       }
     });
     if (clearBtn) clearBtn.addEventListener('click', () => clearSearch());
+    $$('#search-modes .search-mode').forEach((btn) => {
+      btn.addEventListener('click', () => setSearchKind(btn.dataset.kind));
+    });
+    setSearchKind(state.searchKind);
   }
 
   // ---------------------------------------------------------- keyboard
@@ -2946,6 +3156,7 @@
       return;
     }
     state.capabilities = caps;
+    state.grepMode = caps.grep_mode === 'strict' ? 'strict' : 'fast';
     state.roots = roots.roots || [];
 
     if (!state.roots.length) {

@@ -63,6 +63,10 @@ GREP_MAX_LIMIT = 1000
 GREP_MAX_SCANNED = 60000  #: stop after visiting this many entries
 GREP_MAX_DEPTH = 12  #: do not descend past this directory depth
 
+#: Trust levels for ``/api/grep`` (``mode`` parameter, ``OE_GREP_MODE``).
+GREP_MODES = ("fast", "strict")
+GREP_DEFAULT_MODE = "fast"
+
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -319,6 +323,7 @@ def capabilities(request: Request):
         "upload": settings.allow_upload,
         "max_preview_size": TEXT_PREVIEW_LIMIT,
         "auth": settings.password_required,
+        "grep_mode": _default_grep_mode(),
     }
 
 
@@ -1109,10 +1114,15 @@ def _bundled_ripgrep() -> Optional[str]:
     return _BUNDLED_RG_PATH
 
 
+def _python_grep_forced() -> bool:
+    """True when ``OE_GREP_BACKEND=python`` chose the walker, which is no fallback."""
+    return os.environ.get("OE_GREP_BACKEND", "auto").strip().lower() == "python"
+
+
 def _warn_python_grep() -> None:
-    """Emit a one-time warning that grep fell back to the slow Python walker."""
+    """Warn once that grep fell back to the slow Python walker because none was available."""
     global _GREP_WARNED_PYTHON
-    if _GREP_WARNED_PYTHON:
+    if _GREP_WARNED_PYTHON or _python_grep_forced():
         return
     _GREP_WARNED_PYTHON = True
     _LOGGER.warning(
@@ -1123,6 +1133,40 @@ def _warn_python_grep() -> None:
         sys.platform,
         platform.machine(),
     )
+
+
+def _default_grep_mode() -> str:
+    """The mode a request with no ``mode`` gets: ``OE_GREP_MODE``, else fast.
+
+    Tolerant by design — ``/api/capabilities`` calls it to seed the UI, and a
+    typo in the environment must not turn that page into an error. A request
+    that does ask for a mode still hears about a bad value from ``_grep_mode``.
+    """
+    mode = os.environ.get("OE_GREP_MODE", GREP_DEFAULT_MODE).strip().lower()
+    return mode if mode in GREP_MODES else GREP_DEFAULT_MODE
+
+
+def _grep_mode(requested: str) -> str:
+    """Resolve the trust level: the request wins, then ``OE_GREP_MODE``, then fast.
+
+    ``strict`` exists because an external engine decides a file's encoding from
+    its BOM and otherwise matches raw bytes: a pattern with non-ASCII characters
+    can never hit a BOM-less legacy file (gbk, gb18030, big5, shift_jis, euc_kr,
+    latin-1), and the lines it does hit there are transcoded with replacement
+    characters. Such files never pass a strict UTF-8 decode either, so for an
+    ASCII-only pattern byte matching finds everything a decoded search would —
+    the engine may then name the files even in strict mode, and only the lines
+    are read back through the multi-encoding decoder.
+    """
+    mode = (
+        requested or os.environ.get("OE_GREP_MODE", GREP_DEFAULT_MODE)
+    ).strip().lower()
+    if mode not in GREP_MODES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"mode must be one of: {', '.join(GREP_MODES)}",
+        )
+    return mode
 
 
 def _grep_backend() -> Tuple[Optional[str], Optional[str]]:
@@ -1160,6 +1204,39 @@ def _grep_backend() -> Tuple[Optional[str], Optional[str]]:
     return None, None
 
 
+def _confine_hit(
+    hit: str, base: Path, base_rel: str, ignore, sizes: Dict[str, int]
+) -> Optional[Tuple[str, Path]]:
+    """Keep an engine-reported path, as ``(mount-relative path, absolute path)``.
+
+    Returns ``None`` for anything the Python walker would not have looked at: a
+    path outside ``base``, an ``--ignore`` match, a dot-folder or noise directory,
+    or a file that is empty or over the size cap. ``sizes`` memoizes the stat calls
+    for the duration of one request.
+    """
+    try:
+        rel_to_base = os.path.relpath(hit, str(base))
+    except ValueError:
+        return None
+    if rel_to_base.startswith("..") or os.path.isabs(rel_to_base):
+        return None  # confinement: never accept a hit outside base
+    rel_posix = rel_to_base.replace(os.sep, "/")
+    rel = f"{base_rel}/{rel_posix}" if base_rel else rel_posix
+    if is_ignored(ignore, rel):
+        return None
+    parts = rel.split("/")
+    if any(seg.startswith(".") or seg in SEARCH_SKIP_DIRS for seg in parts[:-1]):
+        return None
+    if rel not in sizes:
+        try:
+            sizes[rel] = os.stat(hit).st_size
+        except OSError:
+            sizes[rel] = -1
+    if sizes[rel] <= 0 or sizes[rel] > GREP_MAX_FILE_SIZE:
+        return None
+    return rel, Path(hit)
+
+
 def _grep_external(
     backend: str,
     tool: str,
@@ -1176,15 +1253,22 @@ def _grep_external(
     The tool is never run through a shell (pattern and path are argv items) and
     only ever sees ``base``, which is inside the mount. Its output is treated as
     untrusted: each hit is re-confined to ``base`` and re-checked against
-    ``--ignore``, the noise-directory rules and the size cap, so results match the
-    Python walker. ``None`` means "unavailable or errored" (e.g. a regex feature
-    ``rg`` lacks), and the caller then runs the pure-Python walker.
+    ``--ignore``, the noise-directory rules and the size cap, so the *file set*
+    matches the Python walker. ``None`` means "unavailable or errored" (e.g. a
+    regex feature ``rg`` lacks), and the caller then runs the pure-Python walker.
+
+    Which lines it finds is the walker's, not the engine's, for UTF-8 and
+    BOM-marked UTF-16 files only; ``_grep_mode`` explains when that is not good
+    enough and the caller should ask for ``strict`` instead.
     """
     args = [tool]
     if backend == "rg":
         args += [
             "--null", "--line-number", "--with-filename", "--no-heading",
             "--color", "never", "--no-messages", "--hidden", "--no-ignore",
+            # --crlf so that `$` matches at the end of a CRLF line, like the
+            # walker, which strips the trailing \r before matching.
+            "--crlf",
             "--max-filesize", f"{max(1, GREP_MAX_FILE_SIZE // (1024 * 1024))}M",
         ]
         for noise in sorted(SEARCH_SKIP_DIRS):
@@ -1208,7 +1292,6 @@ def _grep_external(
     matches: List[dict] = []
     sizes: Dict[str, int] = {}
     truncated = False
-    base_str = str(base)
     stdout = proc.stdout
     try:
         for raw in stdout or ():
@@ -1221,33 +1304,23 @@ def _grep_external(
                 lineno = int(record[sep + 1:colon])
             except ValueError:
                 continue
-            hit = os.fsdecode(record[:sep])
-            try:
-                rel_to_base = os.path.relpath(hit, base_str)
-            except ValueError:
+            confined = _confine_hit(
+                os.fsdecode(record[:sep]), base, base_rel, ignore, sizes
+            )
+            if confined is None:
                 continue
-            if rel_to_base.startswith("..") or os.path.isabs(rel_to_base):
-                continue  # confinement: never accept a hit outside base
-            rel_posix = rel_to_base.replace(os.sep, "/")
-            rel = f"{base_rel}/{rel_posix}" if base_rel else rel_posix
-            if is_ignored(ignore, rel):
-                continue
-            parts = rel.split("/")
-            if any(seg.startswith(".") or seg in SEARCH_SKIP_DIRS for seg in parts[:-1]):
-                continue
-            if rel not in sizes:
-                try:
-                    sizes[rel] = os.stat(hit).st_size
-                except OSError:
-                    sizes[rel] = -1
-            if sizes[rel] <= 0 or sizes[rel] > GREP_MAX_FILE_SIZE:
-                continue
+            rel = confined[0]
             text = record[colon + 1:].decode("utf-8", "replace")
             if text.endswith("\r"):
                 text = text[:-1]
             snippet = text if len(text) <= GREP_MAX_LINE else text[:GREP_MAX_LINE] + "…"
             matches.append(
-                {"path": rel, "line": lineno, "text": snippet, "kind": kind_for(parts[-1], False)}
+                {
+                    "path": rel,
+                    "line": lineno,
+                    "text": snippet,
+                    "kind": kind_for(rel.rsplit("/", 1)[-1], False),
+                }
             )
             if len(matches) >= limit:
                 truncated = True
@@ -1263,6 +1336,77 @@ def _grep_external(
     return {"matches": matches, "truncated": truncated}
 
 
+def _grep_engine_files(
+    tool: str,
+    base: Path,
+    base_rel: str,
+    pattern: str,
+    regex: "re.Pattern[str]",
+    literal: bool,
+    ignore_case: bool,
+    ignore,
+    limit: int,
+) -> Optional[dict]:
+    """Strict mode: let ``rg -l`` name the files, then read the matching lines here.
+
+    Only ever called with an ASCII ``pattern``, which every encoding sees as the
+    same bytes the walker decodes, so the candidate list cannot miss a hit — it can
+    only add false positives (a byte that is a trail byte in a multibyte sequence),
+    which ``_grep_file`` then discards. Reading the files here rather than trusting
+    ``rg``'s output is what keeps a hit in a gbk or latin-1 file legible. ``None``
+    means the engine cannot be used and the walker must cover the whole tree.
+    """
+    args = [
+        tool,
+        "--null", "--files-with-matches", "--no-messages", "--hidden",
+        "--no-ignore", "--crlf",
+        "--max-filesize", f"{max(1, GREP_MAX_FILE_SIZE // (1024 * 1024))}M",
+    ]
+    for noise in sorted(SEARCH_SKIP_DIRS):
+        args += ["--glob", f"!{noise}/"]
+    if ignore_case:
+        args += ["--ignore-case"]
+    if literal:
+        args += ["--fixed-strings"]
+    args += ["-e", pattern, str(base)]
+
+    try:
+        proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    except OSError:
+        return None
+
+    sizes: Dict[str, int] = {}
+    candidates: List[Tuple[str, Path]] = []
+    stdout = proc.stdout
+    try:
+        payload = stdout.read() if stdout is not None else b""
+    finally:
+        if stdout is not None:
+            stdout.close()
+        returncode = proc.wait()
+    if returncode == 2:
+        return None  # rg rejected the pattern: the walker has to see everything
+    for raw in payload.split(b"\x00"):
+        if raw:
+            confined = _confine_hit(os.fsdecode(raw), base, base_rel, ignore, sizes)
+            if confined is not None:
+                candidates.append(confined)
+
+    matches: List[dict] = []
+    truncated = False
+    for rel, full in sorted(candidates, key=lambda item: item[0]):
+        found = _grep_file(
+            full, rel, regex, kind_for(rel.rsplit("/", 1)[-1], False), limit - len(matches)
+        )
+        if not found:
+            continue
+        matches.extend(found)
+        if len(matches) >= limit:
+            truncated = True
+            break
+    return {"matches": matches, "truncated": truncated}
+
+
 @router.get("/api/grep")
 def grep_files(
     request: Request,
@@ -1272,15 +1416,23 @@ def grep_files(
     ignore_case: bool = False,
     literal: bool = False,
     limit: int = GREP_DEFAULT_LIMIT,
+    mode: str = "",
 ):
     """Full-text search: lines matching ``pattern`` in text files under a directory.
 
-    A cross-platform ``grep -rn``. When ``rg`` or ``grep`` is on ``PATH`` it does
-    the heavy lifting (much faster on large trees) and every hit is re-verified
-    here; otherwise — or if the tool rejects the pattern — a pure-Python walker
-    runs, so behaviour is identical on Windows, Linux and slim containers.
-    Read-only, so it needs no ``--edit``. Force the engine with
-    ``OE_GREP_BACKEND=auto|rg|grep|python``.
+    A cross-platform ``grep -rn``, read-only so it needs no ``--edit``. Engine
+    priority is a bundled ripgrep, then ``rg``/``grep`` on ``PATH``, then a
+    dependency-free Python walker; force one with ``OE_GREP_BACKEND``.
+
+    ``mode=fast`` (default, or ``OE_GREP_MODE``) lets the engine write the result
+    lines. That is exact for an ASCII pattern and for UTF-8 or BOM-marked UTF-16
+    files, but a pattern containing non-ASCII characters misses files saved in a
+    BOM-less legacy encoding (gbk, gb18030, big5, shift_jis, euc_kr, latin-1),
+    which the walker does find; with the last-resort ``grep`` engine even an ASCII
+    pattern misses those files, because it reports them as binary. ``mode=strict``
+    never misses: such a pattern is searched by the walker alone, an ASCII one only
+    uses ripgrep to name the candidate files and reads their lines through the same
+    decoder as previews.
     """
     mount = _mount(request, root)
     base = _existing(request, mount, path)
@@ -1294,18 +1446,28 @@ def grep_files(
     except re.error as exc:
         raise HTTPException(status_code=400, detail=f"Invalid pattern: {exc}") from exc
 
+    mode = _grep_mode(mode)
     ignore = _settings(request).ignore
     limit = max(1, min(limit, GREP_MAX_LIMIT))
     base_rel = mount.relative(base) if base != mount.path else ""
 
     backend, tool = _grep_backend()
+    result = None
     if tool is None:
         _warn_python_grep()
-    result = (
-        _grep_external(backend, tool, base, base_rel, pattern, literal, ignore_case, ignore, limit)
-        if tool
-        else None
-    )
+    elif mode == "fast":
+        result = _grep_external(
+            backend, tool, base, base_rel, pattern, literal, ignore_case, ignore, limit
+        )
+    elif backend == "rg" and pattern.isascii():
+        # Under strict, ``grep`` is not trusted to name the files either: it has no
+        # --crlf, and in a UTF-8 locale it treats a BOM-less legacy file as binary
+        # and skips it outright rather than matching its ASCII bytes.
+        result = _grep_engine_files(
+            tool, base, base_rel, pattern, regex, literal, ignore_case, ignore, limit
+        )
+        if result is not None:
+            backend = "rg+python"
     if result is None:
         backend = "python"
         result = _grep_python(mount, base, regex, ignore, limit)
@@ -1316,6 +1478,7 @@ def grep_files(
             "root": root,
             "path": base_rel,
             "pattern": pattern,
+            "mode": mode,
             "matches": matches,
             "returned": len(matches),
             "truncated": result["truncated"],

@@ -32,6 +32,10 @@
           <kbd class="search-kbd">/</kbd>
           <button class="search-clear" id="search-clear" hidden data-icon="x" aria-label="清除"></button>
         </div>
+        <div class="search-modes" id="search-modes" role="group" aria-label="搜索方式">
+          <button type="button" class="search-mode active" id="search-mode-name" data-kind="name" aria-pressed="true">文件名</button>
+          <button type="button" class="search-mode" id="search-mode-content" data-kind="content" aria-pressed="false">内容</button>
+        </div>
         <div class="tree-wrap" id="tree-wrap">
           <div class="tree" id="tree" role="tree"></div>
           <div class="search-results" id="search-results" hidden></div>

@@ -57,7 +57,13 @@ def test_capabilities_are_readonly_by_default(client: TestClient) -> None:
     data = client.get("/api/capabilities").json()
     assert data["edit"] is False
     assert data["upload"] is False
+    assert data["grep_mode"] == "fast"
     assert "title" not in data
+
+
+def test_content_search_has_a_ui_entry(client: TestClient) -> None:
+    assert 'data-kind="content"' in client.get("/").text
+    assert "/api/grep" in client.get("/static/app.js").text
 
 
 def test_roots(client: TestClient) -> None:
