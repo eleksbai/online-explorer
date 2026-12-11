@@ -192,6 +192,14 @@
   const THUMB_CACHE_LIMIT = 600;
   const NO_THUMB_EXTS = ['heic', 'heif', 'avif'];
 
+  // Preview pane width and how much of a file it renders before asking the
+  // user to open the full view.
+  const PREVIEW_DEFAULT = 460;
+  const PREVIEW_MIN = 280;
+  const PREVIEW_LINES = 600;
+  const PREVIEW_CHARS = 60000;
+  const PREVIEW_DIR_SHOWN = 60;
+
   const state = {
     roots: [],
     root: null,
@@ -211,6 +219,8 @@
     searchKind: 'name',
     grepMode: 'fast',
     jumpLine: 0,
+    selected: null, // listing entry shown in the preview pane
+    previewToken: 0, // cancels a preview paint that a newer selection replaced
   };
 
   const treeState = {
@@ -311,6 +321,7 @@
     state.dirStat = null;
     clearTreeCache();
     closeDrawer();
+    closePreview();
     clearSearch(true);
     const tree = $('#tree');
     if (tree) tree.innerHTML = '';
@@ -519,6 +530,12 @@
   // variant and pins the file version. That makes every URL immutable, so the
   // browser cache is the primary layer and this module adds one more in front of
   // it: the <img> element itself, reused across re-renders and navigation.
+  //
+  // One request per tile, put straight on the element: the page keeps no queue,
+  // no timer and no retry. Concurrency is the server's job — it holds a request on
+  // a fair decode queue until a slot frees, so a photo directory opens with
+  // latency instead of broken tiles, and the browser's own connection limit is
+  // the only throttle the client needs.
 
   const thumbCache = new Map();
 
@@ -566,13 +583,16 @@
     const cached = thumbCache.get(key);
     if (cached) return cached;
     const el = document.createElement('img');
+    // The browser picks when a tile is worth fetching and how many run at once;
+    // the server picks how many it decodes. Nothing has to be coordinated here.
     el.loading = 'lazy';
     el.decoding = 'async';
     el.alt = '';
+    el.dataset.thumbKey = key;
     el.addEventListener('load', () => syncThumb(el));
     el.addEventListener('error', () => {
-      // Remember the failure so a broken file does not get refetched on every
-      // repaint; a new version changes the key and tries again.
+      // Remember it: a file that cannot be tiled must not be asked again on every
+      // repaint. A new version changes the key and gets a fresh chance.
       el.dataset.failed = '1';
       syncThumb(el);
     });
@@ -653,6 +673,8 @@
     if (state.editing && state.dirty) {
       if (!window.confirm('当前文件有未保存的修改，确定要离开吗？')) return;
     }
+    // Navigating abandons the listing, so the preview has nothing to show.
+    closePreview();
     state.root = root;
     state.path = path;
     state.editing = false;
@@ -948,6 +970,7 @@
 
   async function renderCurrent() {
     const token = ++state.navToken;
+    closePreview();
     setDocumentTitle(state.path);
     renderBreadcrumbs(null);
     renderToolbar(null);
@@ -1194,6 +1217,14 @@
       '</div>';
   }
 
+  // Header row of the list view; its grid tracks match .file-row through
+  // --list-cols so the titles stay above their columns.
+  function dirColumns() {
+    return '<div class="dir-cols" aria-hidden="true"><span class="dc-name">名称</span>' +
+      '<span class="dc-size">大小</span><span class="dc-time">修改时间</span>' +
+      '<span class="dc-actions"></span></div>';
+  }
+
   function bindDirEntries(viewport, data) {
     viewport.querySelectorAll('[data-thumb]').forEach((slot) => {
       const item = data.items.find((entry) => entry.path === slot.dataset.thumb);
@@ -1205,9 +1236,17 @@
       slot.appendChild(el);
       syncThumb(el);
     });
+    const itemOf = (row) => data.items.find((entry) => entry.path === row.dataset.path);
     viewport.querySelectorAll('[data-role="entry"]').forEach((row) => {
       const open = () => navigate(state.root, row.dataset.path);
-      row.addEventListener('click', open);
+      // A single click only selects the entry and previews it on the right;
+      // opening takes a double click. `detail > 1` is the second click of a
+      // pair, dropped so the pane never flashes just before navigating.
+      row.addEventListener('click', (event) => {
+        if (event.detail > 1) return;
+        previewEntry(itemOf(row));
+      });
+      row.addEventListener('dblclick', open);
       row.addEventListener('keydown', (event) => {
         if (event.key === 'Enter' || event.key === ' ') {
           event.preventDefault();
@@ -1242,11 +1281,13 @@
     viewport.innerHTML = `<div class="dir-view">` +
       `<div class="dir-head"><span class="dir-title">${icon('folder-open')} ${dirs} 个文件夹 · ${files} 个文件</span>` +
       `<span>${esc(state.path || state.root)}</span></div>` +
+      (grid || !data.items.length ? '' : dirColumns()) +
       (data.items.length
         ? `<div class="${grid ? 'dir-grid' : 'dir-list'}">${data.items.map(dirEntryMarkup).join('')}</div>`
         : `<div class="empty-state">${icon('folder')}<strong>这个目录是空的</strong><p>${state.capabilities.upload ? '把文件拖到这里，或点击右上角的「新建文件夹」「上传」按钮。' : '启动时加上 --edit 就可以在这里上传文件或新建文件夹。'}</p></div>`) +
       '</div>';
     bindDirEntries(viewport, data);
+    syncSelection();
   }
 
   async function renderDirView(stat, token) {
@@ -1268,6 +1309,297 @@
       highlightActive();
       revealActiveRow();
     }
+  }
+
+  // ---------------------------------------------------------- preview pane
+  //
+  // The listing owns the full content width until something is picked. A click
+  // selects an entry and previews it in the pane on the right, which squeezes
+  // the listing to the left; only a double click (or the pane's open button)
+  // leaves the directory. The tree keeps navigating on a single click.
+
+  let previewWidth = PREVIEW_DEFAULT;
+
+  function previewMaxWidth() {
+    const split = $('#split');
+    const total = split ? split.clientWidth : window.innerWidth;
+    return Math.max(PREVIEW_MIN, Math.min(Math.round(total * 0.68), total - 320));
+  }
+
+  function applyPreviewWidth(width, persist) {
+    const next = Math.round(Math.min(Math.max(width, PREVIEW_MIN), previewMaxWidth()));
+    previewWidth = next;
+    document.documentElement.style.setProperty('--preview-w', `${next}px`);
+    const handle = $('#preview-resizer');
+    if (handle) {
+      handle.setAttribute('aria-valuenow', String(next));
+      handle.setAttribute('aria-valuemax', String(previewMaxWidth()));
+    }
+    if (persist) storeValue('oe-preview-width', next);
+    return next;
+  }
+
+  function initPreview() {
+    const saved = Number.parseFloat(readStorage('oe-preview-width') || '');
+    applyPreviewWidth(Number.isFinite(saved) ? saved : PREVIEW_DEFAULT, false);
+
+    const handle = $('#preview-resizer');
+    if (handle) {
+      let startX = 0;
+      let startWidth = 0;
+      let dragging = false;
+
+      handle.addEventListener('pointerdown', (event) => {
+        if (event.button !== 0) return;
+        dragging = true;
+        startX = event.clientX;
+        startWidth = previewWidth;
+        document.body.classList.add('resizing-preview');
+        try { handle.setPointerCapture(event.pointerId); } catch (err) { /* ignore */ }
+        event.preventDefault();
+      });
+      handle.addEventListener('pointermove', (event) => {
+        if (!dragging) return;
+        // The pane sits on the right, so dragging left makes it wider.
+        applyPreviewWidth(startWidth - (event.clientX - startX), false);
+      });
+      const finishDrag = () => {
+        if (!dragging) return;
+        dragging = false;
+        document.body.classList.remove('resizing-preview');
+        storeValue('oe-preview-width', previewWidth);
+      };
+      handle.addEventListener('pointerup', finishDrag);
+      handle.addEventListener('pointercancel', finishDrag);
+      handle.addEventListener('lostpointercapture', finishDrag);
+      handle.addEventListener('dblclick', () => applyPreviewWidth(PREVIEW_DEFAULT, true));
+      handle.addEventListener('keydown', (event) => {
+        const step = event.key === 'ArrowLeft' ? 24 : event.key === 'ArrowRight' ? -24 : 0;
+        if (step) {
+          event.preventDefault();
+          applyPreviewWidth(previewWidth + step, true);
+        }
+      });
+    }
+
+    const onLayoutChange = () => {
+      // Below the mobile breakpoint a tap opens directly, so no pane is kept.
+      if (isMobileLayout()) closePreview();
+      applyPreviewWidth(previewWidth, false);
+    };
+    if (navQuery.addEventListener) navQuery.addEventListener('change', onLayoutChange);
+    else if (navQuery.addListener) navQuery.addListener(onLayoutChange);
+    window.addEventListener('resize', debounce(() => applyPreviewWidth(previewWidth, false), 120));
+  }
+
+  function closePreview() {
+    state.selected = null;
+    state.previewToken += 1;
+    const pane = $('#preview');
+    const handle = $('#preview-resizer');
+    if (pane) {
+      pane.hidden = true;
+      pane.innerHTML = '';
+    }
+    if (handle) handle.hidden = true;
+    syncSelection();
+  }
+
+  function syncSelection() {
+    const viewport = $('#viewport');
+    if (!viewport) return;
+    const path = state.selected ? state.selected.path : null;
+    $$('[data-role="entry"]', viewport).forEach((row) => {
+      row.classList.toggle('selected', path !== null && row.dataset.path === path);
+    });
+  }
+
+  function previewEntry(item) {
+    if (!item) return;
+    // Narrow screens navigate on a single tap; the pane would leave no room.
+    if (isMobileLayout()) {
+      navigate(state.root, item.path);
+      return;
+    }
+    const pane = $('#preview');
+    if (!pane) return;
+    state.selected = item;
+    const token = ++state.previewToken;
+    pane.hidden = false;
+    const handle = $('#preview-resizer');
+    if (handle) handle.hidden = false;
+    applyPreviewWidth(previewWidth, false);
+    syncSelection();
+    pane.innerHTML = '<div class="viewer-loading" style="min-height:180px"><div class="spinner"></div><span>正在读取预览…</span></div>';
+    const query = `?root=${encodeURIComponent(state.root)}&path=${encodeURIComponent(item.path)}`;
+    api(`/api/stat${query}`).then((stat) => {
+      if (token !== state.previewToken) return;
+      renderPreview(stat, token);
+    }).catch((err) => {
+      if (token !== state.previewToken) return;
+      pane.innerHTML = previewHead({ name: item.name, type: item.type, kind: item.kind }) +
+        `<div class="pv-note">${icon('alert')}<p>${esc(err.message)}</p></div>`;
+      bindPreviewControls(pane, item);
+    });
+  }
+
+  function previewSubtitle(stat) {
+    if (stat.type === 'dir') return '文件夹';
+    const label = KIND_LABELS[stat.kind] || (stat.kind ? String(stat.kind).toUpperCase() : '文件');
+    return `${label} · ${fmtSize(stat.size)}`;
+  }
+
+  function previewHead(stat) {
+    return `<div class="preview-head">` +
+      `<span class="pv-icon">${fileIcon(stat)}</span>` +
+      `<span class="pv-title"><span class="pv-name" title="${esc(stat.name)}">${esc(stat.name)}</span>` +
+      `<span class="pv-sub">${esc(previewSubtitle(stat))}</span></span>` +
+      `<button class="icon-btn" data-pv="open" type="button" title="打开（或双击列表项）" aria-label="打开">${icon('external')}</button>` +
+      `<button class="icon-btn" data-pv="close" type="button" title="关闭预览 (Esc)" aria-label="关闭预览">${icon('x')}</button>` +
+      `</div>`;
+  }
+
+  function previewFoot(stat) {
+    const size = stat.type === 'dir' ? '' : `<span>${esc(fmtSize(stat.size))}</span>`;
+    const download = stat.type === 'file' && stat.path
+      ? `<a class="pv-link" href="${rawUrl(stat.path, stat.mtime, 'download=1')}">${icon('download')}下载</a>`
+      : '';
+    return `<div class="preview-foot"><span title="${esc(fmtDate(stat.mtime))}">修改于 ${esc(fmtRelative(stat.mtime))}</span>` +
+      `${size}<span class="spacer"></span>${download}</div>`;
+  }
+
+  function bindPreviewControls(pane, stat) {
+    const close = pane.querySelector('[data-pv="close"]');
+    if (close) close.addEventListener('click', closePreview);
+    const open = pane.querySelector('[data-pv="open"]');
+    if (open) open.addEventListener('click', () => navigate(state.root, stat.path));
+  }
+
+  function renderPreview(stat, token) {
+    const pane = $('#preview');
+    if (!pane) return;
+    pane.innerHTML = previewHead(stat) + '<div class="preview-body"></div>' + previewFoot(stat);
+    bindPreviewControls(pane, stat);
+    const body = pane.querySelector('.preview-body');
+    if (stat.type === 'dir') renderPreviewDir(body, stat, token);
+    else renderPreviewFile(body, stat, token);
+  }
+
+  function previewMedia(stat, tag) {
+    const media = document.createElement('div');
+    media.className = 'pv-media';
+    const el = document.createElement(tag);
+    if (tag === 'img') {
+      el.alt = stat.name;
+      el.draggable = false;
+    } else {
+      el.controls = true;
+      el.preload = tag === 'video' ? 'metadata' : 'auto';
+    }
+    el.src = rawUrl(stat.path, stat.mtime);
+    media.appendChild(el);
+    return media;
+  }
+
+  function previewSlice(text) {
+    let out = text;
+    let truncated = false;
+    if (out.length > PREVIEW_CHARS) {
+      out = out.slice(0, PREVIEW_CHARS);
+      truncated = true;
+    }
+    const lines = out.split('\n');
+    if (lines.length > PREVIEW_LINES) {
+      out = lines.slice(0, PREVIEW_LINES).join('\n');
+      truncated = true;
+    }
+    return { text: out, truncated };
+  }
+
+  function renderPreviewFile(body, stat, token) {
+    if (stat.kind === 'image') { body.appendChild(previewMedia(stat, 'img')); return; }
+    if (stat.kind === 'video') { body.appendChild(previewMedia(stat, 'video')); return; }
+    if (stat.kind === 'audio') { body.appendChild(previewMedia(stat, 'audio')); return; }
+    if (stat.kind === 'pdf' || stat.kind === 'html') {
+      const frame = document.createElement('iframe');
+      frame.className = 'pv-frame';
+      frame.src = rawUrl(stat.path, stat.mtime);
+      if (stat.kind === 'html') frame.setAttribute('sandbox', 'allow-scripts allow-forms allow-modals allow-popups');
+      body.appendChild(frame);
+      return;
+    }
+    if (TEXT_KINDS.includes(stat.kind)) { renderPreviewText(body, stat, token); return; }
+    body.innerHTML = `<div class="pv-note">${fileIcon(stat)}<p>该类型的文件不支持预览</p>` +
+      `<button class="btn small primary" data-pv-open type="button">${icon('external')}打开</button>` +
+      `<a class="btn small" href="${rawUrl(stat.path, stat.mtime, 'download=1')}">${icon('download')}下载</a></div>`;
+    const open = body.querySelector('[data-pv-open]');
+    if (open) open.addEventListener('click', () => navigate(state.root, stat.path));
+  }
+
+  async function renderPreviewText(body, stat, token) {
+    const limit = Math.min(state.capabilities.max_preview_size || MAX_RENDER_CHARS, MAX_RENDER_CHARS);
+    if (limit > 0 && stat.size > limit) {
+      body.innerHTML = `<div class="pv-note">${icon('alert')}<p>文件 ${esc(fmtSize(stat.size))} 超过预览上限，打开后可查看完整内容</p>` +
+        `<button class="btn small primary" data-pv-open type="button">${icon('external')}打开</button></div>`;
+      const btn = body.querySelector('[data-pv-open]');
+      if (btn) btn.addEventListener('click', () => navigate(state.root, stat.path));
+      return;
+    }
+    try {
+      const data = await fetchText(stat);
+      if (token !== state.previewToken) return;
+      const sliced = previewSlice(data.content);
+      body.innerHTML = '';
+      const pre = document.createElement('pre');
+      pre.className = 'pv-code';
+      pre.innerHTML = highlightCode(sliced.text, langOf(stat));
+      body.appendChild(pre);
+      if (sliced.truncated) {
+        const note = document.createElement('div');
+        note.className = 'pv-note';
+        note.textContent = `仅预览前 ${PREVIEW_LINES} 行，双击或打开查看完整内容`;
+        body.appendChild(note);
+      }
+    } catch (err) {
+      if (token !== state.previewToken) return;
+      body.innerHTML = `<div class="pv-note">${icon('alert')}<p>${esc(err.message)}</p></div>`;
+    }
+  }
+
+  async function renderPreviewDir(body, stat, token) {
+    body.innerHTML = '<div class="viewer-loading" style="min-height:140px"><div class="spinner"></div><span>读取目录…</span></div>';
+    let data;
+    try {
+      const query = `?root=${encodeURIComponent(state.root)}&path=${encodeURIComponent(stat.path)}`;
+      data = await api(`/api/list${query}`);
+    } catch (err) {
+      if (token !== state.previewToken) return;
+      body.innerHTML = `<div class="pv-note">${icon('alert')}<p>${esc(err.message)}</p></div>`;
+      return;
+    }
+    if (token !== state.previewToken) return;
+    const dirs = data.items.filter((item) => item.type === 'dir').length;
+    const files = data.items.length - dirs;
+    const shown = data.items.slice(0, PREVIEW_DIR_SHOWN);
+    const rows = shown.map((item) => `<div class="pv-item" data-pv-item="${esc(item.path)}">` +
+      fileIcon(item) +
+      `<span class="pv-item-name" title="${esc(item.name)}">${esc(item.name)}</span>` +
+      `<span class="pv-item-meta">${item.type === 'dir' ? '' : esc(fmtSize(item.size))}</span>` +
+      `</div>`).join('');
+    body.innerHTML = `<div class="pv-summary">${icon('folder-open')}<span>${dirs} 个文件夹 · ${files} 个文件</span></div>` +
+      (shown.length ? `<div class="pv-list">${rows}</div>` : '<div class="pv-note">空目录</div>') +
+      (data.items.length > shown.length
+        ? `<div class="pv-note">仅列出前 ${shown.length} 项，双击此文件夹查看全部</div>`
+        : '');
+    body.querySelectorAll('[data-pv-item]').forEach((row) => {
+      const item = data.items.find((entry) => entry.path === row.dataset.pvItem);
+      if (!item) return;
+      row.addEventListener('click', (event) => {
+        if (event.detail > 1) return;
+        previewEntry(item);
+      });
+      row.addEventListener('dblclick', () => navigate(state.root, item.path));
+    });
   }
 
   async function renderFileView(stat, token) {
@@ -3297,6 +3629,7 @@
     if (drawer && drawer.classList.contains('open')) { closeDrawer(); return; }
     if (searchMode) { clearSearch(); return; }
     if (state.editing) { cancelEditor(); return; }
+    if (state.selected) { closePreview(); return; }
   }
 
   function initKeyboard() {
@@ -3368,7 +3701,7 @@
     await navigate(root, validRoot ? initial.path : '', { replace: shouldReplace });
     appStarted = true;
 
-    window.__oe = { state, treeState, authState, api, toast, navigate, icon }; // debug handle
+    window.__oe = { state, treeState, authState, api, toast, navigate, icon, previewEntry, closePreview }; // debug handle
     document.dispatchEvent(new CustomEvent('oe:ready'));
   }
 
@@ -3377,6 +3710,7 @@
     initTheme();
     initSidebar();
     initDirView();
+    initPreview();
     initUpload();
     initSearch();
     initDragDrop();

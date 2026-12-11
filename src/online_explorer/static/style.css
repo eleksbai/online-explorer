@@ -28,6 +28,9 @@
   --radius-sm: 7px;
   --topbar-h: 56px;
   --sidebar-w: 292px;
+  --preview-w: 460px;
+  /* Name / size / modified / action slot, shared by the listing rows and the column header. */
+  --list-cols: minmax(0, 1fr) 96px 150px 34px;
   --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
     "Hiragino Sans GB", "Microsoft YaHei", "Helvetica Neue", Arial, sans-serif;
   --mono: ui-monospace, SFMono-Regular, "Cascadia Code", "JetBrains Mono",
@@ -592,11 +595,147 @@ body.resizing video { pointer-events: none; }
 .tool-btn .ico { width: 15px; height: 15px; }
 .tool-sep { width: 1px; height: 18px; background: var(--border); margin: 0 4px; }
 
-.viewport { flex: 1; min-height: 0; overflow: auto; position: relative; }
+.split { flex: 1; display: flex; min-width: 0; min-height: 0; }
+
+.viewport { flex: 1; min-width: 0; min-height: 0; overflow: auto; position: relative; }
+
+/* ---------------------------------------------------------- preview pane */
+
+/* The listing fills the whole content area until an entry is picked; only then
+   does the pane appear and squeeze the listing to the left. */
+
+.preview-resizer {
+  flex: none;
+  width: 6px;
+  margin-left: -3px;
+  cursor: col-resize;
+  position: relative;
+  z-index: 6;
+  touch-action: none;
+}
+.preview-resizer::after {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 2px;
+  right: 2px;
+  border-radius: 2px;
+  background: transparent;
+  transition: background 0.12s;
+}
+.preview-resizer:hover::after,
+.preview-resizer:focus-visible::after,
+body.resizing-preview .preview-resizer::after { background: var(--accent); }
+.preview-resizer:focus-visible { outline: none; }
+
+body.resizing-preview { cursor: col-resize; user-select: none; -webkit-user-select: none; }
+body.resizing-preview iframe,
+body.resizing-preview video { pointer-events: none; }
+
+.preview {
+  flex: none;
+  width: var(--preview-w);
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  background: var(--panel);
+  border-left: 1px solid var(--border);
+}
+
+.preview-head {
+  flex: none;
+  min-height: 46px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px 6px 13px;
+  border-bottom: 1px solid var(--border);
+}
+.preview-head .pv-icon { flex: none; display: grid; place-items: center; }
+.preview-head .pv-title { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+.preview-head .pv-name { font-size: 12.5px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.preview-head .pv-sub { font-size: 11px; color: var(--text-faint); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+.preview-body { flex: 1; min-height: 0; overflow: auto; display: flex; flex-direction: column; background: var(--bg); }
+.preview-body .pv-media {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 14px;
+  background: var(--bg-soft);
+}
+.preview-body .pv-media img,
+.preview-body .pv-media video { max-width: 100%; max-height: 100%; object-fit: contain; border-radius: 5px; }
+.preview-body .pv-media audio { width: 100%; }
+.preview-body .pv-frame { flex: 1; width: 100%; height: 100%; border: 0; background: var(--bg-soft); }
+.preview-body .pv-code {
+  margin: 0;
+  padding: 12px 14px 28px;
+  font: 11.5px/18px var(--mono);
+  white-space: pre;
+  tab-size: 4;
+  color: var(--text);
+}
+.pv-summary {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 13px;
+  border-bottom: 1px solid var(--border);
+  color: var(--text-mute);
+  font-size: 12px;
+}
+.pv-list { display: flex; flex-direction: column; padding: 5px; }
+.pv-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 30px;
+  padding: 0 8px;
+  border-radius: 6px;
+  cursor: pointer;
+  color: var(--text);
+}
+.pv-item:hover { background: var(--bg-soft); }
+.pv-item .pv-item-name { flex: 1; min-width: 0; font-size: 12.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.pv-item .pv-item-meta { flex: none; color: var(--text-faint); font-size: 11px; font-variant-numeric: tabular-nums; }
+.pv-note {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  padding: 26px 18px;
+  color: var(--text-faint);
+  font-size: 12px;
+  line-height: 1.7;
+  text-align: center;
+}
+.pv-note .ico { width: 26px; height: 26px; opacity: 0.6; }
+.pv-note p { margin: 0; }
+.preview-foot {
+  flex: none;
+  min-height: 34px;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 5px 13px;
+  border-top: 1px solid var(--border);
+  color: var(--text-faint);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+}
+.preview-foot .spacer { flex: 1; }
+.pv-link { display: inline-flex; align-items: center; gap: 4px; color: var(--text-mute); font-size: 11.5px; }
+.pv-link:hover { color: var(--accent); }
+.pv-link .ico { width: 13px; height: 13px; }
 
 /* ---------------------------------------------------------- directory */
 
-.dir-view { padding: 16px 22px 60px; max-width: 1180px; }
+.dir-view { padding: 16px 22px 60px; }
 .dir-head {
   display: flex;
   align-items: center;
@@ -609,9 +748,24 @@ body.resizing video { pointer-events: none; }
 .dir-head .dir-title { display: flex; align-items: center; gap: 7px; color: var(--text-mute); font-weight: 600; font-size: 12.5px; }
 .dir-list { display: flex; flex-direction: column; }
 
+/* Column titles that line up with the row grid below them. */
+.dir-cols {
+  display: grid;
+  grid-template-columns: var(--list-cols);
+  align-items: center;
+  gap: 10px;
+  min-height: 28px;
+  padding: 0 8px 0 12px;
+  margin-bottom: 2px;
+  border-bottom: 1px solid var(--border);
+  color: var(--text-faint);
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
 .file-row {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 96px 150px 34px;
+  grid-template-columns: var(--list-cols);
   align-items: center;
   gap: 10px;
   min-height: 42px;
@@ -645,6 +799,10 @@ body.resizing video { pointer-events: none; }
 .file-row .fr-actions .icon-btn { width: 26px; height: 26px; }
 .file-row .fr-actions .icon-btn .ico { width: 14px; height: 14px; }
 .file-row:focus-visible { outline: 2px solid var(--accent); outline-offset: -1px; }
+/* The entry the preview pane is showing. */
+.file-row.selected,
+.file-row.selected:hover { background: var(--accent-soft); }
+.file-row.selected .fr-name-text { color: var(--accent-strong); font-weight: 600; }
 
 /* ---------------------------------------------------------- grid view */
 
@@ -669,6 +827,9 @@ body.resizing video { pointer-events: none; }
 .file-tile:hover { background: var(--bg-soft); }
 .file-tile:active { background: var(--bg-mute); }
 .file-tile:focus-visible { outline: 2px solid var(--accent); outline-offset: -1px; }
+.file-tile.selected,
+.file-tile.selected:hover { background: var(--accent-soft); }
+.file-tile.selected .ft-name { color: var(--accent-strong); }
 .ft-thumb {
   position: relative;
   aspect-ratio: 4 / 3;
@@ -1580,15 +1741,20 @@ body.resizing video { pointer-events: none; }
   .app.nav-hidden .sidebar-backdrop { display: none; }
   .brand-name { display: none; }
   .toolbar { flex-wrap: wrap; }
-  .file-row { grid-template-columns: minmax(0, 1fr) 150px 34px; }
-  .file-row .fr-size { display: none; }
+  :root { --list-cols: minmax(0, 1fr) 150px 34px; }
+  .file-row .fr-size,
+  .dir-cols .dc-size { display: none; }
+  /* Narrow screens open on a single tap, so the pane never comes into play. */
+  .preview,
+  .preview-resizer { display: none; }
   .markdown-body { padding: 20px 18px 60px; }
 }
 
 @media (max-width: 620px) {
   .root-tabs { display: none; }
-  .file-row { grid-template-columns: minmax(0, 1fr) 34px; }
-  .file-row .fr-time { display: none; }
+  :root { --list-cols: minmax(0, 1fr) 34px; }
+  .file-row .fr-time,
+  .dir-cols .dc-time { display: none; }
   .tool-btn .label { display: none; }
   .dir-view { padding: 12px 10px 60px; }
   .dir-grid { gap: 8px; }
@@ -1600,6 +1766,8 @@ body.resizing video { pointer-events: none; }
 @media (pointer: coarse) {
   .sidebar-resizer { width: 14px; margin-left: -7px; }
   .sidebar-resizer::after { left: 5px; right: 5px; }
+  .preview-resizer { width: 14px; margin-left: -7px; }
+  .preview-resizer::after { left: 5px; right: 5px; }
   .tree-row { height: 38px; padding-left: calc(4px + var(--depth, 0) * 13px); }
   .search-wrap input { height: 38px; font-size: 16px; }
   .login-field input { font-size: 16px; }

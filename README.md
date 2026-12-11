@@ -40,7 +40,7 @@ Read-only by default, listening on `0.0.0.0:8000` (same as `python -m http.serve
 
 ## Installation
 
-Requires Python 3.9+.
+Requires Python 3.10+.
 
 ```bash
 # Recommended: install as a standalone command-line tool
@@ -114,6 +114,7 @@ The banner lists the address of every root:
 | `-P, --password [PASSWORD]` | Require an access password; omitting the value prompts securely (recommended, so the password stays out of shell history) |
 | `--public-files` | Relaxed auth: keep `/raw/<root>/<file>` links open without a password even when one is set, so third-party tools can fetch files by direct URL; directory browsing and the API stay protected |
 | `--absolute` | Send absolute paths of shared directories and files to the browser (hidden by default, relative paths only) |
+| `-v, --verbose` | Log application events to stderr at DEBUG level (thumbnail rejections, search backend); warnings such as a thumbnail that could not be built are printed either way. Nothing is ever written to disk |
 | `-V, --version` | Print the version |
 
 ## Supported formats
@@ -136,7 +137,7 @@ The banner lists the address of every root:
 ## Interface
 
 - **Left**: root switcher, file tree, live filter and global search; the sidebar is resizable and becomes a collapsible drawer on narrow screens.
-- **Right**: directory listing / file preview / editor, with breadcrumbs and toolbar actions (new folder, upload, download, copy content, edit, rename, delete, properties, copy link, refresh).
+- **Right**: a directory listing with `名称 / 大小 / 修改时间` column headers, the file preview and the editor, all under the breadcrumbs and toolbar actions (new folder, upload, download, copy content, edit, rename, delete, properties, copy link, refresh). The listing spans the full width by default; a single click previews an entry in a resizable pane on the right and a double click opens it.
 - **File properties**: the toolbar ⓘ opens a drawer on the right; images include a thumbnail and dimensions; absolute paths are hidden unless the server is started with `--absolute`.
 - **Page title**: the browser tab shows the current relative path (e.g. `src/online_explorer/static`), or `Online Explorer` at a root.
 
@@ -146,7 +147,7 @@ The banner lists the address of every root:
 | --- | --- |
 | `/` | Focus the search box |
 | `Enter` (in the search box) | Global search |
-| `Esc` | Close the properties drawer / leave search / cancel editing; on mobile, collapse the sidebar drawer first |
+| `Esc` | Close the properties drawer / leave search / cancel editing / close the preview pane; on mobile, collapse the sidebar drawer first |
 | `Ctrl/Cmd + S` | Save the file being edited |
 | `Ctrl/Cmd + B` | Collapse / expand the sidebar |
 
@@ -159,6 +160,7 @@ Built for bandwidth-limited or high-latency networks; every cache invalidates au
 - **File previews/media**: image, video and PDF URLs carry `?v=<mtime>`, so a version is never transferred twice; when the file changes on disk, a refresh requests a new URL and forces a fresh download. Requests without a version are served `no-cache`.
 - **Directory listings, properties, text, search**: responses carry `ETag` and `no-cache`; unchanged payloads return `304 Not Modified` with headers only.
 - **Large text files**: code/plain text over 2 MB is requested in 2000-line (or 512 KB) chunks, so only the visible range travels; requests carry the file mtime and return `409` if the file changed while browsing, never splicing old and new content.
+- **Grid thumbnails**: one request per tile, put straight on the `<img>` — no client-side queue, timer or retry. Concurrency is the server's job: past its 4 image / 2 video decode slots a request waits on a fair queue and is answered as soon as a slot frees, so a photo directory costs latency instead of showing broken tiles, and the waiting never occupies a worker thread the rest of the API needs. `503` is only the valve for a queue that waited out its whole budget (30 s for images, 180 s for video frames); a `4xx` is final and leaves the file icon.
 - The server honours `If-None-Match` and `If-Modified-Since`; Range requests (video etc.) are unaffected.
 
 So a normal refresh only pulls what changed, and everything else comes from the browser cache or 304 responses; after external changes, refresh the page or reopen the directory to see the latest content.
@@ -204,22 +206,28 @@ uv run python -m online_explorer . --edit
 uv build                # build sdist + wheel (version taken from the git tag)
 ```
 
+Running from the source tree needs no install: `main.py` puts `src/` on `sys.path` and forwards every argument to the CLI, so `python main.py ./docs --edit` is the same command as `online-explorer ./docs --edit`. Use the interpreter that has the dependencies — plain `python3 main.py` works after `pip install -e .` (or with the deps installed globally), otherwise prefer `uv run python main.py`. Without an installed distribution the banner reports the version as `0.0.0` (hatch-vcs reads it from the package metadata), and full-text search falls back to a system `rg`/`grep` unless `uv build` has unpacked the bundled ripgrep into `src/online_explorer/_bin`.
+
 The version comes from git tags through [hatch-vcs](https://github.com/ofek/hatch-vcs); `pyproject.toml` never stores a hand-maintained version number.
 
 Layout:
 
 ```
+main.py             # run from source: python main.py [DIR ...] (forwards to cli.main)
 src/online_explorer/
 ├── cli.py          # CLI entry point and startup banner
 ├── app.py          # FastAPI app factory, SPA routes, raw file responses, session middleware
 ├── api.py          # JSON API (session / list / stat / text / save / mkdir / rename / delete / upload / search)
 ├── auth.py         # password session tokens (in-memory, expiry and revocation)
 ├── fs.py           # mounts, path safety, ignore patterns, file classification, image sizes, text encodings
+├── logs.py         # terminal logging: one stderr handler, `-v` for DEBUG, no files
 ├── mcp_server.py   # MCP server wrapping the JSON API as agent tools (optional `mcp` extra)
 ├── thumbs.py       # grid thumbnails: server-fixed variants, in-memory LRU (Pillow, plus ffmpeg for video)
 └── static/         # frontend (plain HTML/CSS/JS, no build step)
 tests/              # pytest tests
 ```
+
+[`AGENTS.md`](AGENTS.md) holds the conventions for agents and contributors. The one that surprises people: the frontend in `static/` and the API are served by the same package, so neither side carries compatibility branches for the other's version — change the pair together.
 
 ## Publishing to PyPI
 

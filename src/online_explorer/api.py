@@ -17,6 +17,7 @@ import time
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
+from anyio import to_thread
 from fastapi import APIRouter, File, HTTPException, Request, UploadFile
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel
@@ -38,8 +39,12 @@ from .fs import (
     probe_image,
     version_matches,
 )
+from .logs import LOGGER_NAME
 
 router = APIRouter()
+
+#: Application logger; the CLI attaches its stderr handler (see ``logs.py``).
+_LOGGER = logging.getLogger(LOGGER_NAME)
 
 TEXT_KINDS = {"code", "text", "markdown", "json", "csv", "html"}
 META_TEXT_LIMIT = 4 * 1024 * 1024
@@ -85,6 +90,10 @@ def _sessions(request: Request) -> Optional[SessionStore]:
 
 def _thumbs(request: Request) -> Optional[thumbs.ThumbCache]:
     return getattr(request.app.state, "thumbs", None)
+
+
+def _thumb_queue(request: Request) -> thumbs.DecodeQueue:
+    return request.app.state.thumb_queue
 
 
 def _entry_escapes(mount: Mount, entry: os.DirEntry) -> bool:
@@ -455,8 +464,9 @@ def stat_path(request: Request, root: str, path: str):
     return _revalidated(result)
 
 
-def _thumbnail(
+async def _thumbnail(
     cache: Optional[thumbs.ThumbCache],
+    queue: thumbs.DecodeQueue,
     target: Path,
     variant_name: str,
     info: os.stat_result,
@@ -464,8 +474,10 @@ def _thumbnail(
 ) -> Tuple[bytes, str]:
     """Cached thumbnail, decoding a bounded number of sources at a time.
 
-    ``video`` picks the backend *and* the slot pool: an ffmpeg run holds its
-    thread far longer than a photo decode, so the two never queue behind each other.
+    ``video`` picks the backend *and* the pool: an ffmpeg run holds its slot far
+    longer than a photo decode, so the two never wait behind each other. A full
+    pool makes a request queue instead of fail, which is what lets the client keep
+    its loading trivial: a burst of visible tiles costs latency, not broken images.
     """
     variant = thumbs.check_source(target, variant_name, info.st_size, video=video)
     key = thumbs.thumb_key(target, info.st_mtime_ns, info.st_size, variant_name)
@@ -473,27 +485,52 @@ def _thumbnail(
         hit = cache.get(key)
         if hit is not None:
             return hit
-    if not thumbs.acquire_slot(video=video):
-        raise thumbs.ThumbnailBusy("Too many thumbnails are being generated")
-    try:
-        # Another request may have built this while we waited for a slot.
+    build = thumbs.build_video_frame if video else thumbs.build_thumbnail
+    async with queue.slot(video=video):
+        # Another request may have built this while we waited in line, which is
+        # the whole point of queueing: the tile arrives without a second decode.
         if cache is not None:
             hit = cache.get(key)
             if hit is not None:
                 return hit
-        if video:
-            payload = thumbs.build_video_frame(target, variant)
-        else:
-            payload = thumbs.build_thumbnail(target, variant)
-    finally:
-        thumbs.release_slot(video=video)
+        # Pillow and ffmpeg block, so the decode runs on a worker thread while the
+        # request's own coroutine waits; the slot is only given back once it ends.
+        payload = await to_thread.run_sync(build, target, variant)
     if cache is None:
         return payload
     return cache.put(key, payload[0], payload[1])
 
 
-@router.get("/api/thumb")
-def thumbnail_path(
+def _log_thumb_failure(
+    mount: Mount,
+    target: Path,
+    variant_name: str,
+    video: bool,
+    exc: thumbs.ThumbError,
+    started: float,
+) -> None:
+    """Write why a thumbnail was refused to the terminal.
+
+    The browser only gets a status plus a path-scrubbed detail, so the two 503
+    causes (a queue that waited out its budget / ffmpeg running out of time) are
+    indistinguishable there. They are not here: a 5xx is a server-side capacity
+    problem and warns; the 4xx rejections come from the client and wait for
+    ``--verbose``. The elapsed time tells the first one apart at a glance.
+    """
+    log = _LOGGER.warning if exc.status >= 500 else _LOGGER.debug
+    log(
+        "thumbnail %s: variant=%s video=%s elapsed=%.0fms root=%s path=%s",
+        exc.reason,
+        variant_name,
+        "yes" if video else "no",
+        (time.perf_counter() - started) * 1000,
+        mount.name,
+        mount.relative(target),
+    )
+
+
+@router.api_route("/api/thumb", methods=["GET", "HEAD"])
+async def thumbnail_path(
     request: Request,
     root: str,
     path: str,
@@ -506,6 +543,14 @@ def thumbnail_path(
     it needs and pins the source version with ``v`` so the answer can be cached
     forever. A wrong ``v`` costs a revalidation instead of a stale tile. Frames
     are decoded into memory; nothing is ever written next to the source.
+
+    Concurrency is the server's problem, not the caller's: a request that lands
+    while every decode slot is busy waits on a fair queue and is answered as soon
+    as one frees. A client may therefore issue one request per tile and never
+    retry, and only a queue that has waited out its whole budget answers 503.
+
+    ``HEAD`` is served too, which reports the type and length a ``GET`` would
+    return without transferring it; it waits and decodes exactly like one.
     """
     mount = _mount(request, root)
     target = _existing(request, mount, path)
@@ -520,11 +565,14 @@ def thumbnail_path(
         raise HTTPException(
             status_code=500, detail=_os_detail(request, exc, "Cannot read file")
         ) from exc
+    video = kind == "video"
+    started = time.perf_counter()
     try:
-        data, media_type = _thumbnail(
-            _thumbs(request), target, type, info, video=kind == "video"
+        data, media_type = await _thumbnail(
+            _thumbs(request), _thumb_queue(request), target, type, info, video=video
         )
     except thumbs.ThumbError as exc:
+        _log_thumb_failure(mount, target, type, video, exc, started)
         raise HTTPException(
             status_code=exc.status,
             # ffmpeg quotes the input path in its error text, and paths of
@@ -1150,8 +1198,6 @@ def _grep_python(
 
 #: Cached ``shutil.which`` lookups so a request does not re-scan ``PATH``.
 _GREP_TOOL_CACHE: Dict[str, Optional[str]] = {}
-
-_LOGGER = logging.getLogger("online_explorer")
 
 #: Canonical bundled-ripgrep file name per ``(sys.platform, machine)``, matching
 #: the archive under ``vendor/ripgrep``. Platforms not listed here have no

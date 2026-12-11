@@ -26,9 +26,12 @@ import shutil
 import subprocess
 import threading
 from collections import OrderedDict
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, Optional, Tuple
+
+import anyio
 
 from .fs import file_ext, probe_image
 
@@ -74,10 +77,9 @@ MAX_SOURCE_PIXELS = 40_000_000
 #: itself (SVG straight to /raw, the rest to an icon).
 UNSUPPORTED_EXTS = frozenset({"svg", "avif", "heic", "heif"})
 
-#: How many thumbnails may be decoded at once; extra requests answer 503 so a
-#: photo directory never saturates the whole server.
+#: How many thumbnails may be decoded at once. Everything beyond that waits in a
+#: queue instead of being refused: see ``DecodeQueue``.
 BUILD_CONCURRENCY = 4
-_build_slots = threading.BoundedSemaphore(BUILD_CONCURRENCY)
 
 # ---------------------------------------------------------------------------
 # Video first frames
@@ -86,7 +88,14 @@ _build_slots = threading.BoundedSemaphore(BUILD_CONCURRENCY)
 #: A video decode costs a full container open plus one frame, so it gets its own
 #: smaller budget: two at a time, and one of them cannot starve image requests.
 VIDEO_CONCURRENCY = 2
-_video_slots = threading.BoundedSemaphore(VIDEO_CONCURRENCY)
+
+#: How long a request may wait behind that queue. A photo decodes in tens of
+#: milliseconds, so 30 s is hundreds of them; a frame takes up to
+#: ``VIDEO_TIMEOUT_S``, so the video allowance covers a dozen. They exist only as
+#: a safety valve: an endless pile-up should answer something rather than hold a
+#: connection forever.
+QUEUE_WAIT_IMAGE_S = 30.0
+QUEUE_WAIT_VIDEO_S = 180.0
 
 #: Wall-clock limit for one ffmpeg run. Generous enough for a 4K frame on slow
 #: spinning media, short enough that a pathological file cannot hold a worker.
@@ -127,19 +136,50 @@ def _video_quality(jpeg_quality: int) -> int:
     return max(2, min(31, round(31 - 29 * jpeg_quality / 100)))
 
 
-def acquire_slot(video: bool = False) -> bool:
-    """Take one decode slot without queueing (callers answer 503 instead)."""
-    return (_video_slots if video else _build_slots).acquire(blocking=False)
+class DecodeQueue:
+    """How many sources may be decoded at once, and who waits for the next slot.
 
+    A request that finds the pool busy joins a queue instead of being turned
+    away: ``anyio.Semaphore`` hands permits to its waiters in order, so a client
+    is never starved by a burst that arrived behind it. Waiting costs a
+    coroutine rather than a worker thread, so a deep queue cannot stall the rest
+    of the API, and a browser that gives up mid-wait simply cancels its request.
 
-def release_slot(video: bool = False) -> None:
-    (_video_slots if video else _build_slots).release()
+    One instance lives on ``app.state``: every mount shares the same budget and
+    each uvicorn worker keeps its own.
+    """
+
+    def __init__(self, images: int = BUILD_CONCURRENCY, videos: int = VIDEO_CONCURRENCY):
+        self.image = anyio.Semaphore(images)
+        self.video = anyio.Semaphore(videos)
+
+    @asynccontextmanager
+    async def slot(self, video: bool = False, timeout: Optional[float] = None):
+        """Hold one decode slot, waiting for it to free."""
+        sem = self.video if video else self.image
+        if timeout is None:
+            timeout = QUEUE_WAIT_VIDEO_S if video else QUEUE_WAIT_IMAGE_S
+        with anyio.move_on_after(timeout) as deadline:
+            await sem.acquire()
+        if deadline.cancelled_caught:
+            # Only reachable once the queue itself has outlived its budget.
+            raise ThumbnailBusy("Too many thumbnails are being generated")
+        try:
+            yield
+        finally:
+            sem.release()
 
 
 class ThumbError(Exception):
-    """A thumbnail that cannot be produced, with the status worth returning."""
+    """A thumbnail that cannot be produced, with the status worth returning.
+
+    ``reason`` is the token the endpoint logs: the browser only sees a status
+    code, so "waited too long in the queue" and "ffmpeg ran out of time" have to
+    survive in the terminal instead.
+    """
 
     status = 500
+    reason = "error"
     headers: Optional[dict] = None
 
 
@@ -160,14 +200,18 @@ class SourceTooLarge(ThumbError):
 
 
 class ThumbnailBusy(ThumbError):
+    """The queue never freed a slot within its budget (see ``DecodeQueue``)."""
+
     status = 503
-    headers = {"Retry-After": "1"}
+    reason = "queued"
+    headers = {"Retry-After": "5"}
 
 
 class ThumbnailTimeout(ThumbError):
-    """ffmpeg ran out of its wall-clock budget; back off longer than for a busy slot."""
+    """ffmpeg ran out of its wall-clock budget; the file is not worth retrying soon."""
 
     status = 503
+    reason = "timeout"
     headers = {"Retry-After": "5"}
 
 

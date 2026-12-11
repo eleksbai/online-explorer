@@ -18,7 +18,7 @@ from . import __version__
 from .api import router as api_router
 from .auth import COOKIE_NAME, DEFAULT_SESSION_TTL, SessionStore
 from .fs import Mount, is_ignored, mime_for, version_matches
-from .thumbs import ThumbCache
+from .thumbs import DecodeQueue, ThumbCache
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 INDEX_FILE = STATIC_DIR / "index.html"
@@ -158,6 +158,9 @@ def create_app(
     # Thumbnails are process-local by design; nothing is ever written next to
     # the mounted files, so a restart simply starts the cache empty again.
     app.state.thumbs = ThumbCache()
+    # One decode budget per process: requests that arrive while it is exhausted
+    # wait their turn instead of failing.
+    app.state.thumb_queue = DecodeQueue()
 
     @app.middleware("http")
     async def require_session(request: Request, call_next):

@@ -12,6 +12,7 @@ from typing import List, Optional, Sequence
 from . import __version__
 from .app import create_app
 from .fs import MountError, build_mounts, normalize_ignore
+from .logs import configure_logging
 
 #: Sentinel used by ``--password`` when no value is given (prompt instead).
 _PASSWORD_PROMPT = object()
@@ -196,6 +197,12 @@ def build_parser() -> argparse.ArgumentParser:
         "(default: hidden, only relative paths)",
     )
     parser.add_argument(
+        "-v", "--verbose", action="store_true",
+        help="print application events to stderr at DEBUG level (thumbnail "
+        "rejections, search backend); warnings such as a thumbnail that could "
+        "not be built show up either way. Nothing is written to disk",
+    )
+    parser.add_argument(
         "-V", "--version", action="version", version=f"%(prog)s {__version__}",
     )
     return parser
@@ -217,6 +224,9 @@ def main(argv: Optional[List[str]] = None) -> None:
     allow_edit = args.edit
     allow_upload = args.edit
     ignore = normalize_ignore(args.ignore)
+
+    # Terminal-only logging: warnings by default, everything at DEBUG with -v.
+    configure_logging(args.verbose)
 
     password = args.password
     if password is _PASSWORD_PROMPT:

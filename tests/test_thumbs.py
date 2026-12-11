@@ -5,9 +5,9 @@ from __future__ import annotations
 import io
 import shutil
 import subprocess
-import threading
 from pathlib import Path
 
+import anyio
 import pytest
 from fastapi.testclient import TestClient
 from PIL import Image
@@ -90,6 +90,17 @@ def get(client: TestClient, path: str, root: str = "pics", **extra):
     params = {"root": root, "path": path, "v": mtime(client, path, root)}
     params.update(extra)
     return client.get("/api/thumb", params=params)
+
+
+def busy_pool(client: TestClient, monkeypatch, *, video: bool = False) -> None:
+    """Take away every slot of one pool and shorten the wait a request may spend.
+
+    The budget is what makes an exhausted pool observable in a test: the request
+    has to queue first and only answer 503 once that queue itself ran out of time.
+    """
+    name = "video" if video else "image"
+    monkeypatch.setattr(client.app.state.thumb_queue, name, anyio.Semaphore(0))
+    monkeypatch.setattr(thumbs_mod, f"QUEUE_WAIT_{name.upper()}_S", 0.05)
 
 
 def test_thumbnail_scales_to_the_server_variant(client: TestClient) -> None:
@@ -186,16 +197,66 @@ def test_thumbnail_rejects_undecodable_image(client: TestClient) -> None:
 
 def test_answers_from_cache_when_slots_are_busy(client, monkeypatch) -> None:
     get(client, "photo.jpg")  # warm the cache
-    monkeypatch.setattr(thumbs_mod, "_build_slots", threading.BoundedSemaphore(0))
+    busy_pool(client, monkeypatch)
     assert get(client, "photo.jpg").status_code == 200
-    assert client.get(
+    res = get(client, "logo.png")
+    assert res.status_code == 503
+    assert res.headers["retry-after"] == "5"
+
+
+def test_decode_queue_serves_its_waiters_in_order() -> None:
+    """A full pool is waited out, not refused, and nobody is starved."""
+    queue = thumbs_mod.DecodeQueue(images=1, videos=1)
+    order: list = []
+
+    async def worker(index: int) -> None:
+        async with queue.slot(timeout=5):
+            order.append(index)
+            await anyio.sleep(0.02)
+
+    async def scenario() -> None:
+        async with anyio.create_task_group() as group:
+            for index in range(3):
+                group.start_soon(worker, index)
+                await anyio.sleep(0.005)  # register the waiters one by one
+
+    anyio.run(scenario)
+    assert order == [0, 1, 2]
+
+
+def test_decode_queue_gives_up_only_after_its_budget() -> None:
+    queue = thumbs_mod.DecodeQueue(images=0, videos=0)
+
+    async def scenario() -> None:
+        async with queue.slot(timeout=0.02):
+            raise AssertionError("a slot was handed out although none existed")
+
+    with pytest.raises(thumbs_mod.ThumbnailBusy):
+        anyio.run(scenario)
+
+
+def test_head_answers_without_transferring(client, monkeypatch) -> None:
+    """``HEAD`` says what a ``GET`` would return, and waits for a slot like one."""
+    head = client.head(
+        "/api/thumb",
+        params={"root": "pics", "path": "photo.jpg", "v": mtime(client, "photo.jpg")},
+    )
+    assert head.status_code == 200
+    assert not head.content
+    assert head.headers["content-type"].startswith("image/jpeg")
+    assert int(head.headers["content-length"]) == len(get(client, "photo.jpg").content)
+    # A path that will never work says so, so the client stops retrying.
+    assert client.head(
+        "/api/thumb", params={"root": "pics", "path": "notes.txt", "v": "1"}
+    ).status_code == 415
+    # A busy server asks for a delay instead of a defeat.
+    busy_pool(client, monkeypatch)
+    busy = client.head(
         "/api/thumb",
         params={"root": "pics", "path": "logo.png", "v": mtime(client, "logo.png")},
-    ).status_code == 503
-    assert "retry-after" in client.get(
-        "/api/thumb",
-        params={"root": "pics", "path": "logo.png", "v": mtime(client, "logo.png")},
-    ).headers
+    )
+    assert busy.status_code == 503
+    assert int(busy.headers["retry-after"]) > 0
 
 
 def test_cache_holds_one_entry_per_file_version(client: TestClient) -> None:
@@ -322,7 +383,7 @@ def test_slow_decode_backs_off(video_client: TestClient, monkeypatch) -> None:
 
 @needs_ffmpeg
 def test_a_saturated_video_pool_leaves_images_alone(video_client: TestClient, monkeypatch) -> None:
-    monkeypatch.setattr(thumbs_mod, "_video_slots", threading.BoundedSemaphore(0))
+    busy_pool(video_client, monkeypatch, video=True)
     assert get(video_client, "clip.mp4", root="clips").status_code == 503
     assert get(video_client, "photo.jpg", root="clips").status_code == 200
 

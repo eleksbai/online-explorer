@@ -55,7 +55,13 @@
           <nav class="breadcrumbs" id="breadcrumbs" aria-label="路径"></nav>
           <div class="toolbar-actions" id="toolbar-actions"></div>
         </div>
-        <div class="viewport" id="viewport"></div>
+        <div class="split" id="split">
+          <div class="viewport" id="viewport"></div>
+          <div class="preview-resizer" id="preview-resizer" role="separator" aria-orientation="vertical"
+               aria-label="调整预览宽度" aria-controls="preview" aria-valuemin="280" aria-valuemax="900"
+               aria-valuenow="460" title="拖动调整预览宽度，双击恢复默认" tabindex="0" hidden></div>
+          <aside class="preview" id="preview" aria-label="预览" hidden></aside>
+        </div>
       </main>
 
       <div class="sidebar-backdrop" id="sidebar-backdrop" hidden></div>
