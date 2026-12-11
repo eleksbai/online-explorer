@@ -14,6 +14,7 @@
     'chevron-down': '<path d="m6 9 6 6 6-6"/>',
     moon: '<path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8Z"/>',
     sun: '<circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/>',
+    auto: '<circle cx="12" cy="12" r="9"/><path fill="currentColor" stroke="none" d="M12 3a9 9 0 0 0 0 18Z"/>',
     folder: '<path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/>',
     'folder-open': '<path d="m6 14 1.5-2.9A2 2 0 0 1 9.24 10H20a2 2 0 0 1 1.94 2.5l-1.54 6a2 2 0 0 1-1.95 1.5H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H18a2 2 0 0 1 2 2v2"/>',
     file: '<path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/>',
@@ -183,12 +184,13 @@
   // ---------------------------------------------------------- state
 
   const DIR_VIEWS = ['list', 'grid'];
-  const TILE_MIN = 120;
+  // A tile narrower than TILE_MIN cannot show its name. The server owns one
+  // thumbnail size (480px long edge), so TILE_MAX is the widest tile that stays
+  // sharp at 2x density - the grid only ever *downscales* the same bytes.
+  // TILE_DEFAULT is the tile width a listing starts at when nothing was picked.
+  const TILE_MIN = 100;
   const TILE_MAX = 260;
   const TILE_DEFAULT = 160;
-  // The server owns one thumbnail size (480px long edge); 260 CSS px is the
-  // widest tile that stays sharp at 2x density, so the slider only ever
-  // *downscales* the same bytes.
   const THUMB_CACHE_LIMIT = 600;
   const NO_THUMB_EXTS = ['heic', 'heif', 'avif'];
 
@@ -209,11 +211,11 @@
     dir: null,
     dirStat: null,
     dirView: 'list',
-    tileSize: TILE_DEFAULT,
+    tileColumns: null, // picked density; null means "whatever suits the current width"
     editing: false,
     dirty: false,
     editor: null,
-    theme: 'light',
+    theme: 'system',
     navToken: 0,
     filter: '',
     searchKind: 'name',
@@ -336,19 +338,37 @@
 
   // ---------------------------------------------------------- theme
 
-  function applyTheme(theme) {
-    state.theme = theme;
-    document.documentElement.setAttribute('data-theme', theme);
+  const THEME_MODES = ['system', 'light', 'dark'];
+  const THEME_LABELS = { system: '跟随系统', light: '浅色', dark: '深色' };
+  const THEME_ICONS = { system: 'auto', light: 'sun', dark: 'moon' };
+  const schemeQuery = window.matchMedia('(prefers-color-scheme: dark)');
+
+  // What is remembered is the *mode*; the attribute always carries one of the two
+  // palettes the stylesheet defines, so following the system is resolved here and
+  // reacts when the OS switches underneath the page.
+  function applyTheme(mode, persist) {
+    state.theme = THEME_MODES.indexOf(mode) >= 0 ? mode : 'system';
+    const resolved = state.theme === 'system'
+      ? (schemeQuery.matches ? 'dark' : 'light')
+      : state.theme;
+    document.documentElement.setAttribute('data-theme', resolved);
     const btn = $('#btn-theme');
-    btn.innerHTML = icon(theme === 'dark' ? 'sun' : 'moon');
-    try { localStorage.setItem('oe-theme', theme); } catch (err) { /* ignore */ }
+    if (btn) {
+      const label = state.theme === 'system'
+        ? `${THEME_LABELS.system}（${THEME_LABELS[resolved]}）`
+        : THEME_LABELS[state.theme];
+      btn.innerHTML = icon(THEME_ICONS[state.theme]);
+      btn.title = `主题：${label}，点击切换`;
+      btn.setAttribute('aria-label', `主题：${label}`);
+    }
+    if (persist) storeValue('oe-theme', state.theme);
   }
 
   function initTheme() {
-    let saved = null;
-    try { saved = localStorage.getItem('oe-theme'); } catch (err) { /* ignore */ }
-    const prefersDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
-    applyTheme(saved || (prefersDark ? 'dark' : 'light'));
+    applyTheme(readStorage('oe-theme') || 'system', false);
+    const onChange = () => { if (state.theme === 'system') applyTheme('system', false); };
+    if (schemeQuery.addEventListener) schemeQuery.addEventListener('change', onChange);
+    else if (schemeQuery.addListener) schemeQuery.addListener(onChange);
   }
 
   // ---------------------------------------------------------- sidebar
@@ -604,18 +624,57 @@
     return el;
   }
 
-  function tileMinWidth() {
-    // Narrow screens keep some density even when a large tile was saved on a
-    // wide one; auto-fill does the actual column maths from this lower bound.
-    const cap = window.innerWidth < 620 ? 140 : window.innerWidth < 900 ? 200 : TILE_MAX;
-    return Math.max(TILE_MIN, Math.min(state.tileSize, cap));
+  // What the listing has to work with. The grid is its own measure: its width
+  // already excludes the listing padding, the preview pane and the scrollbar, and its
+  // gap comes from the stylesheet instead of a copy of the breakpoints in here.
+  function tileRoom() {
+    const grid = $('.dir-grid');
+    if (!grid) return null;
+    const style = getComputedStyle(grid);
+    return {
+      avail: grid.clientWidth - (parseFloat(style.paddingLeft) || 0) - (parseFloat(style.paddingRight) || 0),
+      gap: parseFloat(style.columnGap) || parseFloat(style.gap) || 0,
+    };
   }
 
-  function applyTileSize(persist) {
-    document.documentElement.style.setProperty('--tile-min', `${tileMinWidth()}px`);
+  // The grid stretches its tiles to fill the row, so a tile width only looks
+  // different when it changes the number of columns; the slider therefore counts
+  // columns. Both limits come from the room the listing has - the loosest and the
+  // densest layout a tile between TILE_MIN and TILE_MAX can make - so every position
+  // is a layout worth showing instead of a stretch that appears to do nothing.
+  function tileLimits(room) {
+    const span = room.avail + room.gap;
+    const min = Math.max(1, Math.floor(span / (TILE_MAX + room.gap)));
+    return { min, max: Math.max(min, Math.floor(span / (TILE_MIN + room.gap))) };
+  }
+
+  function applyTileColumns(persist) {
+    const room = tileRoom();
+    if (!room) return;
+    const limits = tileLimits(room);
+    // With nothing picked the listing starts at the tile width it handles best, so a
+    // phone opens on two or three readable tiles rather than a desktop leftover.
+    const wanted = state.tileColumns
+      || Math.round((room.avail + room.gap) / (TILE_DEFAULT + room.gap));
+    const columns = Math.min(limits.max, Math.max(limits.min, wanted));
+    // The widest tile that still fits `columns` of them: one pixel wider and the last
+    // one wraps, which is the whole layout.
+    const width = Math.max(TILE_MIN, Math.min(TILE_MAX, Math.floor((room.avail - (columns - 1) * room.gap) / columns)));
+    document.documentElement.style.setProperty('--tile-min', `${width}px`);
     const slider = $('#tile-size');
-    if (slider) slider.value = String(state.tileSize);
-    if (persist) storeValue('oe-tile-size', state.tileSize);
+    if (slider) {
+      slider.min = String(limits.min);
+      slider.max = String(limits.max);
+      slider.step = '1';
+      slider.value = String(columns);
+      slider.title = `缩略图大小：${columns} 列`;
+    }
+    // A picked density is a column count, which survives a resized window; an
+    // unpicked one keeps following the width.
+    if (persist) {
+      state.tileColumns = columns;
+      storeValue('oe-tile-columns', columns);
+    }
   }
 
   function applyDirView(view, options = {}) {
@@ -630,14 +689,11 @@
   function initDirView() {
     const savedView = readStorage('oe-dir-view');
     if (DIR_VIEWS.indexOf(savedView) >= 0) state.dirView = savedView;
-    const savedSize = Number.parseFloat(readStorage('oe-tile-size') || '');
-    if (Number.isFinite(savedSize)) {
-      state.tileSize = Math.max(TILE_MIN, Math.min(TILE_MAX, Math.round(savedSize)));
-    }
-    applyTileSize(false);
-    // Only the CSS variable depends on the viewport width, so a resize never
-    // rebuilds the grid (and never loses the scroll position).
-    window.addEventListener('resize', debounce(() => applyTileSize(false), 120));
+    const savedColumns = Number.parseInt(readStorage('oe-tile-columns') || '', 10);
+    if (Number.isFinite(savedColumns) && savedColumns > 0) state.tileColumns = savedColumns;
+    // The limits follow the width of the listing, so a resized window moves them
+    // (the grid itself reflows on its own and keeps the scroll position).
+    window.addEventListener('resize', debounce(() => applyTileColumns(false), 120));
   }
 
   function dirViewControls() {
@@ -649,8 +705,10 @@
     )).join('');
     const density = state.dirView === 'grid'
       ? '<span class="tool-sep"></span><span class="tile-size">' +
-        `<input type="range" id="tile-size" min="${TILE_MIN}" max="${TILE_MAX}" step="20" ` +
-        `value="${state.tileSize}" title="缩略图大小" aria-label="缩略图大小"></span>`
+        // The listing has to be on screen before its width - and with it the limits
+        // and the starting position - can be measured.
+        '<input type="range" id="tile-size" min="1" max="1" step="1" value="1" ' +
+        'title="缩略图大小" aria-label="缩略图大小"></span>'
       : '';
     return `<span class="seg dir-view-seg">${seg}</span>${density}`;
   }
@@ -1062,8 +1120,8 @@
     const tileSlider = $('#tile-size');
     if (tileSlider) {
       tileSlider.addEventListener('input', () => {
-        state.tileSize = Number(tileSlider.value) || TILE_DEFAULT;
-        applyTileSize(true);
+        state.tileColumns = Number(tileSlider.value);
+        applyTileColumns(true);
       });
     }
     scrollBreadcrumbs();
@@ -1277,7 +1335,6 @@
     const files = data.items.length - dirs;
     const grid = state.dirView === 'grid';
     const viewport = $('#viewport');
-    applyTileSize(false);
     viewport.innerHTML = `<div class="dir-view">` +
       `<div class="dir-head"><span class="dir-title">${icon('folder-open')} ${dirs} 个文件夹 · ${files} 个文件</span>` +
       `<span>${esc(state.path || state.root)}</span></div>` +
@@ -1286,6 +1343,8 @@
         ? `<div class="${grid ? 'dir-grid' : 'dir-list'}">${data.items.map(dirEntryMarkup).join('')}</div>`
         : `<div class="empty-state">${icon('folder')}<strong>这个目录是空的</strong><p>${state.capabilities.upload ? '把文件拖到这里，或点击右上角的「新建文件夹」「上传」按钮。' : '启动时加上 --edit 就可以在这里上传文件或新建文件夹。'}</p></div>`) +
       '</div>';
+    // Needs the fresh grid in the document: its width is what gets measured.
+    applyTileColumns(false);
     bindDirEntries(viewport, data);
     syncSelection();
   }
@@ -1336,6 +1395,8 @@
       handle.setAttribute('aria-valuemax', String(previewMaxWidth()));
     }
     if (persist) storeValue('oe-preview-width', next);
+    // The listing just gave up (or got back) width, which moves its tile limits.
+    applyTileColumns(false);
     return next;
   }
 
@@ -3717,7 +3778,8 @@
     initKeyboard();
 
     $('#btn-theme').addEventListener('click', () => {
-      applyTheme(state.theme === 'dark' ? 'light' : 'dark');
+      const next = THEME_MODES[(THEME_MODES.indexOf(state.theme) + 1) % THEME_MODES.length];
+      applyTheme(next, true);
     });
     $('#btn-logout').addEventListener('click', lockSession);
     $('#login-form').addEventListener('submit', submitLogin);
