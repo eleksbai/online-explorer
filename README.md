@@ -24,12 +24,12 @@ Read-only by default, listening on `0.0.0.0:8000` (same as `python -m http.serve
 - **URLs are paths**: the current file path lives in the address bar (`/r/<root>/<path>`); share or bookmark it and a refresh restores the same view.
 - **Rich previews**: images, video, audio, PDF, Markdown, HTML, CSV, JSON, code/text, SVG, and more.
 - **Chunked previews for large files**: code/plain text over 2 MB loads the first 2000 lines, then keeps loading as you scroll with continuous line numbers; if the file changes meanwhile you are asked to reload instead of mixing old and new content.
-- **File properties**: click ⓘ for size, MIME type, permissions and timestamps; images add dimensions, format and aspect ratio; text adds encoding, line and character counts.
+- **File properties**: click ⓘ for size, MIME type, permissions and timestamps, with the mount-relative path ready to copy; images add dimensions, format and aspect ratio; text adds encoding, line and character counts.
 - **Online editing (off by default)**: code/text previews and the editor show line numbers by default (click the gutter to hide them); the edit button toggles the editor and asks to save unsaved changes; `Ctrl+S` saves; external modifications are detected with a 409 conflict.
 - **New folder (off by default)**: click "New folder" in a directory's toolbar and enter a name to create it in the current directory; enabled by `--edit`, with the same name checks as renaming and a 409 conflict for existing names.
 - **Rename (off by default)**: rename files and folders from the toolbar, a listing row or the properties drawer; enabled by `--edit`, and existing names are rejected with a 409 conflict.
 - **Delete (off by default)**: remove files and folders (folders go with everything inside them) from the toolbar, a listing row or the properties drawer; enabled by `--edit`, and the UI asks for confirmation first.
-- **Uploads (off by default)**: button and drag-and-drop uploads, including whole folders (directory structure preserved); overwriting existing files asks for confirmation.
+- **Uploads (off by default)**: button, drag-and-drop and clipboard-paste uploads — a pasted image lands in the folder on screen as `pasted-<timestamp>.<ext>`, keeping the real name when the clipboard carried one — including whole folders (directory structure preserved); overwriting existing files asks for confirmation.
 - **Ignored paths**: `--ignore` hides matching files and directories from the tree, listings and search; globs can be repeated or comma-separated (e.g. `--ignore node_modules --ignore '*.log'`), and ignored paths cannot be opened, uploaded or renamed into, or deleted.
 - **Grid view with thumbnails**: a directory switches between list and grid from the toolbar, and the choice is remembered. Image entries show a real thumbnail and video entries show their **first frame** (marked with a play badge); the size and quality are fixed on the server (one variant, Pillow for photos, `ffmpeg` for video), so the tile-density slider only rescales the same bytes and never re-requests them; because the grid stretches its tiles to fill the row, that slider counts *columns*, and both its limits and its starting point are measured from the width the listing actually has — so every position is a layout you can see. Thumbnails are cached in three layers — an immutable browser cache keyed by the file version, a per-page element cache, and a bounded in-memory LRU on the server — so a warm client asks only for what it is actually missing, and **nothing is ever written into the shared directories**. SVG is rasterized by the browser from `/raw`; HEIC/AVIF, sources above 25 MB / 40 MP and videos on a host without `ffmpeg` fall back to an icon.
 - **Theme**: light, dark or follow the system (the default); the choice is remembered, applied before the first paint, and while following the system the page reacts when the OS switches.
@@ -138,7 +138,7 @@ The banner lists the address of every root:
 
 - **Left**: root switcher, file tree, live filter and global search; the sidebar is resizable and becomes a collapsible drawer on narrow screens.
 - **Right**: a directory listing with `名称 / 大小 / 修改时间` column headers, the file preview and the editor, all under the breadcrumbs and toolbar actions (new folder, upload, download, copy content, edit, rename, delete, properties, copy link, refresh). The listing spans the full width by default; a single click previews an entry in a resizable pane on the right and a double click opens it.
-- **File properties**: the toolbar ⓘ opens a drawer on the right; images include a thumbnail and dimensions; absolute paths are hidden unless the server is started with `--absolute`.
+- **File properties**: the toolbar ⓘ — also on a listing row and in the preview pane header — opens a drawer on the right, where every path has a copy button; images include a thumbnail and dimensions; absolute paths are hidden unless the server is started with `--absolute`.
 - **Page title**: the browser tab shows the current relative path (e.g. `src/online_explorer/static`), or `Online Explorer` at a root.
 
 ### Keyboard shortcuts
@@ -150,6 +150,7 @@ The banner lists the address of every root:
 | `Esc` | Close the properties drawer / leave search / cancel editing / close the preview pane; on mobile, collapse the sidebar drawer first |
 | `Ctrl/Cmd + S` | Save the file being edited |
 | `Ctrl/Cmd + B` | Collapse / expand the sidebar |
+| `Ctrl/Cmd + V` | Upload the image on the clipboard into the folder on screen (needs `--edit`) |
 
 ## Caching and bandwidth
 

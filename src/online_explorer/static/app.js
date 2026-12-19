@@ -1313,6 +1313,10 @@
       });
       row.querySelectorAll('[data-act]').forEach((btn) => {
         btn.addEventListener('click', (event) => {
+          // The preview pane takes width on the first click, shifting these
+          // buttons under the pointer, so the second click of a pair must not
+          // fire an action while the row is being opened.
+          if (event.detail > 1) return;
           event.stopPropagation();
           if (btn.dataset.act === 'info') openInfo(row.dataset.path);
           else if (btn.dataset.act === 'rename') {
@@ -1511,10 +1515,15 @@
   }
 
   function previewHead(stat) {
+    // A failed preview has no stat to open, so it gets no properties button.
+    const info = stat.path
+      ? `<button class="icon-btn" data-pv="info" type="button" title="属性" aria-label="属性">${icon('info')}</button>`
+      : '';
     return `<div class="preview-head">` +
       `<span class="pv-icon">${fileIcon(stat)}</span>` +
       `<span class="pv-title"><span class="pv-name" title="${esc(stat.name)}">${esc(stat.name)}</span>` +
       `<span class="pv-sub">${esc(previewSubtitle(stat))}</span></span>` +
+      info +
       `<button class="icon-btn" data-pv="open" type="button" title="打开（或双击列表项）" aria-label="打开">${icon('external')}</button>` +
       `<button class="icon-btn" data-pv="close" type="button" title="关闭预览 (Esc)" aria-label="关闭预览">${icon('x')}</button>` +
       `</div>`;
@@ -1532,6 +1541,8 @@
   function bindPreviewControls(pane, stat) {
     const close = pane.querySelector('[data-pv="close"]');
     if (close) close.addEventListener('click', closePreview);
+    const info = pane.querySelector('[data-pv="info"]');
+    if (info) info.addEventListener('click', () => openInfo(stat.path));
     const open = pane.querySelector('[data-pv="open"]');
     if (open) open.addEventListener('click', () => navigate(state.root, stat.path));
   }
@@ -3166,11 +3177,6 @@
       `<button class="icon-btn" data-close type="button">${icon('x')}</button></div>` +
       `<div class="drawer-body">${inner}</div>`;
     drawer.querySelector('[data-close]').addEventListener('click', closeDrawer);
-    drawer.querySelectorAll('[data-copy]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        copyText(btn.dataset.copy).then(() => toast('已复制', 'success')).catch(() => toast('复制失败', 'error'));
-      });
-    });
   }
 
   async function openInfo(path) {
@@ -3440,6 +3446,41 @@
       if (!event.dataTransfer) return;
       const files = await collectDroppedFiles(event.dataTransfer);
       uploadFiles(files, currentDirPath());
+    });
+  }
+
+  // ---------------------------------------------------------- paste to upload
+
+  const PASTE_NAMES = ['', 'blob', 'image.png'];
+
+  // A pasted bitmap carries an anonymous placeholder name, so reusing it would
+  // collide with the previous paste; the timestamp gives every paste its own
+  // file. A real name (an image copied from the file manager) is kept as-is.
+  function pastedImageName(file, index) {
+    if (!PASTE_NAMES.includes(file.name)) return file.name;
+    const d = new Date();
+    const ext = (file.type.split('/')[1] || 'png').split('+')[0];
+    return `pasted-${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}` +
+      `-${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}` +
+      `${index ? `-${index + 1}` : ''}.${ext}`;
+  }
+
+  function initPasteUpload() {
+    document.addEventListener('paste', (event) => {
+      if (!state.capabilities.upload) return;
+      const target = event.target;
+      // Fields and the editor keep a plain text paste.
+      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)) return;
+      const images = Array.from((event.clipboardData && event.clipboardData.items) || [])
+        .filter((item) => item.kind === 'file' && item.type.startsWith('image/'))
+        .map((item) => item.getAsFile())
+        .filter(Boolean);
+      if (!images.length) return;
+      event.preventDefault();
+      uploadFiles(images.map((file, index) => {
+        const name = pastedImageName(file, index);
+        return name === file.name ? file : new File([file], name, { type: file.type });
+      }), currentDirPath());
     });
   }
 
@@ -3728,6 +3769,13 @@
     });
 
     $('#drawer-mask').addEventListener('click', closeDrawer);
+    // The panel first shows a placeholder and renderDrawer swaps in the rows
+    // afterwards, so copy buttons are delegated rather than bound per render.
+    $('#drawer').addEventListener('click', (event) => {
+      const btn = event.target.closest('[data-copy]');
+      if (!btn) return;
+      copyText(btn.dataset.copy).then(() => toast('已复制', 'success')).catch(() => toast('复制失败', 'error'));
+    });
   }
 
   // ---------------------------------------------------------- init
@@ -3775,6 +3823,7 @@
     initUpload();
     initSearch();
     initDragDrop();
+    initPasteUpload();
     initKeyboard();
 
     $('#btn-theme').addEventListener('click', () => {
